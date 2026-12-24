@@ -1,0 +1,161 @@
+import Foundation
+
+/// 阿里雲百煉 Qwen ASR 即時辨識（WebSocket run-task 協議）。
+/// 流程：連線（Bearer key）→ run-task → task-started → binary PCM 封包
+///       → result-generated（partial / sentence_end）→ finish-task → task-finished
+final class QwenASRClient: NSObject {
+    var onPartial: ((String) -> Void)?          // 目前累積全文（含未定稿句）
+    var onFinal: ((String) -> Void)?            // 全部定稿
+    var onError: ((String) -> Void)?
+
+    private var task: URLSessionWebSocketTask?
+    private var session: URLSession?
+    private var taskID = ""
+    private var started = false
+    private var finishing = false
+    private var pendingAudio: [Data] = []       // task-started 前先緩衝
+    private var finalSentences: [String] = []   // 已定稿句子
+    private var currentPartial = ""
+
+    func start() {
+        let key = Settings.asrKey
+        guard !key.isEmpty else { onError?("尚未設定 ASR API key"); return }
+        guard let url = URL(string: Settings.region.asrEndpoint) else { return }
+
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("enable", forHTTPHeaderField: "X-DashScope-DataInspection")
+        session = URLSession(configuration: .default)
+        task = session?.webSocketTask(with: req)
+        task?.resume()
+        receiveLoop()
+        sendRunTask()
+    }
+
+    private func sendRunTask() {
+        taskID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        var parameters: [String: Any] = [
+            "format": "pcm",
+            "sample_rate": 16000,
+            "language_hints": ["zh", "en"],
+            "disfluency_removal_enabled": false,
+            "punctuation_prediction_enabled": true,
+        ]
+        let vocab = SharedStore.vocabulary
+        if !vocab.isEmpty {
+            // 熱詞物件：詞 -> 權重（1~5，越高越優先）
+            parameters["vocabulary"] = Dictionary(uniqueKeysWithValues: vocab.map { ($0, 4) })
+        }
+        let msg: [String: Any] = [
+            "header": [
+                "action": "run-task",
+                "task_id": taskID,
+                "streaming": "duplex",
+            ],
+            "payload": [
+                "task_group": "audio",
+                "task": "asr",
+                "function": "recognition",
+                "model": Settings.asrModel,
+                "parameters": parameters,
+                "input": [String: Any](),
+            ],
+        ]
+        sendJSON(msg)
+    }
+
+    /// 送 PCM16 16kHz mono 音訊（建議約 100ms 一包 = 3200 bytes）
+    func sendAudio(_ data: Data) {
+        guard started else { pendingAudio.append(data); return }
+        task?.send(.data(data)) { [weak self] err in
+            if let err { self?.onError?("送音訊失敗：\(err.localizedDescription)") }
+        }
+    }
+
+    func finish() {
+        finishing = true
+        let msg: [String: Any] = [
+            "header": ["action": "finish-task", "task_id": taskID, "streaming": "duplex"],
+            "payload": ["input": [String: Any]()],
+        ]
+        // 若 task 還沒 started，先等 started 後再送（receiveLoop 處理）
+        if started { sendJSON(msg) }
+    }
+
+    func cancel() {
+        task?.cancel(with: .goingAway, reason: nil)
+        session?.invalidateAndCancel()
+        task = nil
+    }
+
+    // MARK: - 接收
+    private func receiveLoop() {
+        task?.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                if !self.finishing {
+                    self.onError?("ASR 連線中斷：\(err.localizedDescription)")
+                }
+            case .success(let message):
+                if case .string(let text) = message { self.handle(text) }
+                self.receiveLoop()
+            }
+        }
+    }
+
+    private func handle(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let header = obj["header"] as? [String: Any],
+              let event = header["event"] as? String else { return }
+        let payload = obj["payload"] as? [String: Any] ?? [:]
+
+        switch event {
+        case "task-started":
+            started = true
+            for chunk in pendingAudio { sendAudio(chunk) }
+            pendingAudio.removeAll()
+            if finishing { finish() }
+
+        case "result-generated":
+            // payload.output.sentence: { text, sentence_end, ... }
+            // 部分模型版本直接給 payload.output.text，兩種都處理。
+            let output = payload["output"] as? [String: Any] ?? [:]
+            if let sentence = output["sentence"] as? [String: Any],
+               let sText = sentence["text"] as? String {
+                let ended = sentence["sentence_end"] as? Bool ?? false
+                if ended {
+                    if !sText.isEmpty { finalSentences.append(sText) }
+                    currentPartial = ""
+                } else {
+                    currentPartial = sText
+                }
+            } else if let sText = output["text"] as? String {
+                currentPartial = sText
+            }
+            onPartial?(finalSentences.joined() + currentPartial)
+
+        case "task-finished":
+            var full = finalSentences.joined()
+            if !currentPartial.isEmpty { full += currentPartial }
+            onFinal?(full)
+            cancel()
+
+        case "task-failed":
+            let msg = header["error_message"] as? String ?? "未知錯誤"
+            onError?("ASR 失敗：\(msg)")
+
+        default:
+            break
+        }
+    }
+
+    private func sendJSON(_ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let text = String(data: data, encoding: .utf8) else { return }
+        task?.send(.string(text)) { [weak self] err in
+            if let err { self?.onError?("ASR 送訊息失敗：\(err.localizedDescription)") }
+        }
+    }
+}

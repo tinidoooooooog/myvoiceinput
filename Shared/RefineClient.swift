@@ -1,0 +1,80 @@
+import Foundation
+
+/// LLM 整理：阿里雲百煉 OpenAI 相容 endpoint，串流輸出。
+enum RefineClient {
+    static let systemPrompt = """
+    你是語音輸入的文字整理器。使用者口述的逐字稿會給你，你只做整理，不回答內容。
+    規則：
+    1. 去掉贅字與口頭禪：嗯、啊、呃、那個、就是說、然後然後、對對對之類無意義填充。
+    2. 改口修正：說話者中途改口時，只保留最後的說法，刪掉被推翻的部分。
+    3. 加上正確標點與分段，長句適當斷句。
+    4. 輸出繁體中文、台灣用語（例：捷運、影片、網路、軟體、品質）。逐字稿若是簡體或大陸用語，轉成繁體台灣用語。
+    5. 數字格式化：金額、日期、時間、電話、百分比用阿拉伯數字（例：三百五十元 → 350元；下午三點半 → 下午3:30）。
+    6. 英文專有名詞、程式碼、產品名保持原樣，不要翻譯。
+    7. 保留原意與語氣，不加內容、不刪實質資訊、不回答問題。
+    8. 只輸出整理後的文字，不要任何解釋、前綴或引號。
+    """
+
+    /// 串流整理。onDelta 收到累積全文；完成回傳全文。
+    static func refine(transcript: String,
+                       contextBefore: String,
+                       contextAfter: String,
+                       vocabulary: [String],
+                       onDelta: @escaping (String) -> Void) async throws -> String {
+        let key = Settings.llmKey
+        guard !key.isEmpty else { throw NSError(domain: "Refine", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "尚未設定 LLM API key"]) }
+        guard let url = URL(string: Settings.region.llmBase + "/chat/completions") else {
+            throw URLError(.badURL)
+        }
+
+        var userContent = ""
+        if !vocabulary.isEmpty {
+            userContent += "【專有名詞表，出現同音字時優先用這些寫法】\(vocabulary.joined(separator: "、"))\n"
+        }
+        if !contextBefore.isEmpty || !contextAfter.isEmpty {
+            userContent += "【輸入框上下文，僅供理解語意與專有名詞，不要輸出】…\(contextBefore)【游標在此】\(contextAfter)…\n"
+        }
+        userContent += "【逐字稿】\n\(transcript)"
+
+        let body: [String: Any] = [
+            "model": Settings.llmModel,
+            "stream": true,
+            "temperature": 0.1,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userContent],
+            ],
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = 30
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            var errText = ""
+            for try await line in bytes.lines { errText += line }
+            throw NSError(domain: "Refine", code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "LLM HTTP \(http.statusCode)：\(errText.prefix(200))"])
+        }
+
+        var full = ""
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data:") else { continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let data = payload.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = obj["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any],
+                  let content = delta["content"] as? String else { continue }
+            full += content
+            onDelta(full)
+        }
+        return full.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

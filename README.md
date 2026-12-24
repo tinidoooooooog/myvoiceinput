@@ -1,0 +1,77 @@
+# 語音輸入（自用 Typeless 替代品）
+
+iPhone 語音輸入鍵盤：按住說話 → 雲端即時辨識 → LLM 整理（去贅字、改口修正、繁體台灣用語）→ 直接插入游標處。先插入逐字稿、整理版回來再覆蓋，附 undo 退回逐字稿。
+
+程式碼公開、自己編譯、自己簽名。API key 在 App 內手動輸入存 Keychain，**絕不進 repo**。雲端只付阿里雲百煉用量，一天約台幣 1 元級。
+
+## 架構
+
+```
+鍵盤擴充（不能用麥克風）                主 App（背景 audio session 待命）
+  按住麥克風鍵 ──Darwin notification──▶  開始錄音 16kHz PCM16
+  讀游標前後上下文 ──App Group──────▶  WebSocket 串流 → 阿里雲百煉 Qwen ASR
+  partial 即時顯示 ◀──App Group─────  result-generated 事件
+  放開按鈕 ────────Darwin notify───▶  finish-task 收尾
+  插入逐字稿（先貼）◀──────────────  逐字稿完成
+  刪舊文插入整理版（後換）◀────────  LLM 串流整理（qwen3.8-flash）
+  ↩︎ undo 退回逐字稿
+```
+
+- ASR：阿里雲百煉 `qwen-audio-3.1-asr-flash-streaming`，WebSocket run-task 協議，PCM 不壓縮串流（上傳量非瓶頸）。
+- 整理：百煉 OpenAI 相容 endpoint，`qwen3.8-flash`，串流輸出。
+- 個人詞彙表當 ASR 熱詞注入 + 給整理模型參考。
+- 歷史只存文字（本機），不存音檔。
+- 動作按鈕入口：綁「語音輸入」捷徑，結果進剪貼簿。
+
+## 一、建 repo 推程式碼
+
+1. GitHub 建一個 **public** repo（public 的 macOS runner 免費無上限）。
+2. 把本專案全部檔案推上去：
+   ```bash
+   git init && git add . && git commit -m "voice input app"
+   git remote add origin https://github.com/<你的帳號>/<repo>.git
+   git push -u origin main
+   ```
+
+## 二、GitHub Actions 編譯 IPA
+
+1. repo 頁面 → **Actions** → **Build unsigned IPA** → **Run workflow**。
+2. 等 macOS runner 跑完（編譯約 5–10 分鐘，尖峰可能排隊）。
+3. 進該次 run 下載 artifact **VoiceInput-unsigned-ipa**，解壓得到 `VoiceInput-unsigned.ipa`。
+
+## 三、SideStore 簽名安裝
+
+1. iPhone 裝好 SideStore（首次需電腦配對，之後 Wi-Fi 重簽）。
+2. 把 IPA 傳到 iPhone（AirDrop / 檔案 App），用 SideStore 開啟安裝，免費 Apple ID 簽名。
+3. **7 天要重簽一次**（SideStore 內按 refresh，建議開自動刷新）。免費簽名同時最多 3 個 App，本 App 含鍵盤擴充算 1 個。
+
+## 四、阿里雲百煉開通與取 key
+
+1. 到 [阿里雲百煉（Model Studio）](https://bailian.console.aliyun.com/) 開通服務。台灣建議選**新加坡區域**（延遲較低），注意 key 與區域綁定，App 設定頁區域要選對應的。
+2. 主控台 → API-KEY → 建立 key，複製 `sk-...`。
+3. 確認已開通模型：`qwen-audio-3.1-asr-flash-streaming`（語音辨識）與 `qwen3.8-flash`（文字生成）。新加坡區新帳號通常有免費額度。
+4. 打開本 App → 設定 → 貼上 key（ASR 與 LLM 可共用同一把）→ 儲存。
+
+## 五、啟用鍵盤
+
+1. iPhone **設定 → 一般 → 鍵盤 → 鍵盤 → 新增鍵盤** → 選「語音輸入鍵盤」。
+2. 點進「語音輸入鍵盤」→ 開啟 **允許完整取用權限**（讀上下文、跟主 App 溝通都需要）。
+3. 打開主 App → 測試頁 → 開啟 **鍵盤待命模式**（允許麥克風）。
+4. 到任何輸入框切換到語音輸入鍵盤，按住「🎤 按住說話」講話，放開即插入。
+
+先在主 App 測試頁講幾句，確認 key 通、看延遲數字，再用鍵盤。
+
+## 費用估計
+
+- ASR：百煉即時辨識按音訊時長計費；整理 LLM：qwen3.8-flash 每百萬 token 輸入約 US$0.15 / 輸出 US$0.47（國際區，2026-12 查證，實際以官網為準）。
+- 一般用量（每天講 100 句、每句 10 秒）合計約 **每天台幣 1 元上下**。比 Typeless 月費 US$12 便宜一個數量級。
+
+## 已知限制
+
+- **7 天重簽**：免費 Apple ID 簽名的宿命，SideStore 自動刷新可緩解。
+- **橘點常亮**：待命模式下麥克風 session 常駐，系統橘色指示燈會亮，Siri 可能被佔用。不用時在主 App 關掉待命。
+- **session 被系統回收**：iOS 記憶體壓力下主 App 可能被殺，鍵盤會提示「開啟主 App 啟動待命模式」，點一下回去重開即可。
+- **銀行類 App**：禁用第三方鍵盤的欄位（密碼欄位也會自動切回系統鍵盤），無解，用動作按鈕+剪貼簿繞。
+- **Keychain sharing**：免費簽名重簽時 keychain access group 可能被剝除，因此 key 同時存一份在 App Group 容器（明文、沙盒隔離）當 fallback。自用可接受；介意請改付費開發者帳號簽名並移除 fallback。
+- **App Group**：同理，免費簽名下 App Group entitlement 由 SideStore 重寫，一般可用；若鍵盤與主 App 溝通異常，先檢查這裡。
+- 噪音環境：靠 ASR 模型本身抗噪 + iOS 語音隔離；旁邊有人講話時準確度會下降。
