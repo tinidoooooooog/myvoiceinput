@@ -1,0 +1,18 @@
+# Xcode / build
+*.xcodeproj/
+DerivedData/
+build/
+*.ipa
+*.xcarchive
+xcuserdata/
+*.xcuserstate
+
+# Secrets — API key 只在 App 內輸入，絕不進 repo
+*.env
+.env.*
+*secret*
+*credentials*
+*.p12
+*.mobileprovision
+
+.DS_Store
