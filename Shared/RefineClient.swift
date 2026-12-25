@@ -41,6 +41,8 @@ enum RefineClient {
             "model": Settings.llmModel,
             "stream": true,
             "temperature": 0.1,
+            "enable_thinking": false,
+            "max_tokens": 1024,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userContent],
