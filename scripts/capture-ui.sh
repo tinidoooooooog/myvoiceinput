@@ -34,19 +34,22 @@ build/venv/bin/python scripts/mock-server.py > captures/mock-server.log 2>&1 & S
 trap 'kill $SERVER 2>/dev/null || true' EXIT
 HARNESS=com.chechangche.voiceinput.harness
 xcrun simctl install "$UDID" build/DerivedData/Build/Products/Debug-iphonesimulator/KeyboardHarness.app
+xcrun simctl privacy "$UDID" grant microphone "$HARNESS"
 xcrun simctl launch "$UDID" "$HARNESS" "${LANGUAGE[@]}" >/dev/null
 RESULTS="$(xcrun simctl get_app_container "$UDID" "$HARNESS" data)/Documents/results.txt"
 sleep 6; xcrun simctl io "$UDID" screenshot captures/harness.png
-for _ in $(seq 240); do [ -f "$RESULTS" ] && break; sleep 1; done
+for _ in $(seq 300); do [ -f "$RESULTS" ] && break; sleep 1; done
 cp "$RESULTS" captures/keyboard-results.txt || { echo "::error::鍵盤測試沒有跑完"; exit 1; }
 cat captures/keyboard-results.txt
+# 模擬器能不能真的開降噪只當參考，不影響結果
+sleep 8; cp "${RESULTS%results.txt}microphone.txt" captures/ 2>/dev/null && cat captures/microphone.txt || echo "microphone: 沒有結果"
 grep -q "RESULT PASS" captures/keyboard-results.txt
 
 open_screen app-first 8   # 第一次啟動較慢，先暖機
 for style in light dark; do
   xcrun simctl ui "$UDID" appearance $style
   for name in kb-idle kb-recording kb-standby kb-access kb-problem kb-done \
-              app-first app-result app-history app-vocabulary app-settings app-guide; do
+              app-first app-result app-history app-vocabulary app-settings app-listening app-guide; do
     shot "$name" "$style-$name"
   done
   record kb-demo "$style-kb-demo"
@@ -55,5 +58,5 @@ xcrun simctl ui "$UDID" appearance light
 record app-demo light-app-demo
 
 xcrun simctl ui "$UDID" content_size accessibility-extra-large
-for name in kb-idle kb-access app-first app-result app-settings; do shot "$name" "large-$name"; done
+for name in kb-idle kb-access app-first app-result app-settings app-listening; do shot "$name" "large-$name"; done
 xcrun simctl ui "$UDID" content_size large

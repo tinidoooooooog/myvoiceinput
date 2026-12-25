@@ -17,12 +17,16 @@ final class RecordingEngine: NSObject, ObservableObject {
     private(set) var level: Float = 0
     /// 動作按鈕模式：這次的結果已經自動放進剪貼簿。
     @Published private(set) var autoCopied = false
+    /// 降噪有沒有真的開起來；失敗時退回一般收音，畫面要講清楚。
+    @Published private(set) var noiseReductionOn = false
+    @Published private(set) var noiseReductionFailed = false
 
     private let engine = AVAudioEngine()
     private var asr: QwenASRClient?
     /// 音訊執行緒與主執行緒共用的資料，只在 audioQueue 上存取。
     private let audioQueue = DispatchQueue(label: "voiceinput.audio")
-    private var sink: QwenASRClient?   // 非 nil 才收音；待命時丟棄
+    private var collecting = false     // 錄音中才留聲音；待命時丟棄
+    private var sink: QwenASRClient?   // 斷線重連的空檔是 nil，聲音照樣留著
     private var pcmBuffer = Data()
     private var retainedPCM = Data()   // 完整錄音保留，串流失敗時重送
 
@@ -33,12 +37,27 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var observers: [AnyObject] = []
     private var sessionID = ""
     private var resumeAfterInterruption = false
-    private var retrying = false       // 正在用保留的錄音重送，最長 20 秒
+    private var request = ASRRequest.fallback
+    private var context: InputContext?
+    private var reconnects = 0
+    private var lastFailure = ""
+    private var retrying = false       // 正在用保留的錄音重送，每次最長 20 秒
+    private var asrDone = false        // 正式結果到了，或確定不會來
+    private var restartAfterDictation = false
+
+    /// 開關麥克風的實作；測試 App 會換成假的。回傳錯誤訊息，nil 是成功。
+    lazy var openMicrophone: (_ noiseReduction: Bool) -> String? = { [unowned self] in
+        self.startAudio(noiseReduction: $0)
+    }
+    lazy var closeMicrophone: () -> Void = { [unowned self] in
+        self.engine.inputNode.removeTap(onBus: 0)
+        self.engine.stop()
+    }
 
     private override init() {
         super.init()
         observers.append(DarwinNotify.observe(Shared.Notify.startDictation) { [weak self] in
-            DispatchQueue.main.async { self?.beginDictation() }
+            DispatchQueue.main.async { self?.beginDictation(context: SharedStore.takeContext()) }
         })
         observers.append(DarwinNotify.observe(Shared.Notify.stopDictation) { [weak self] in
             DispatchQueue.main.async { self?.endDictation() }
@@ -56,13 +75,21 @@ final class RecordingEngine: NSObject, ObservableObject {
         DispatchQueue.main.async {
             guard self.standbyOn else { return }
             if self.engine.isRunning, self.engine.inputNode.outputFormat(forBus: 0) == self.tapFormat { return }
-            self.engine.inputNode.removeTap(onBus: 0)
-            self.engine.stop()
-            self.standbyOn = false
-            self.startEngine()
-            guard !self.standbyOn else { return }
-            self.stopEngine()
+            self.restartEngine()
         }
+    }
+
+    private func restartEngine() {
+        closeMicrophone()
+        standbyOn = false
+        startEngine()
+        if !standbyOn { stopEngine() }
+    }
+
+    /// 設定改了降噪：待命中就重開收音；正在錄音就等這句講完，不打斷。
+    func noiseReductionChanged() {
+        guard standbyOn else { noiseReductionFailed = false; return }
+        if isRecording { restartAfterDictation = true } else { restartEngine() }
     }
 
     // MARK: - 麥克風權限
@@ -120,6 +147,23 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     private func startEngine() {
         resumeAfterInterruption = false
+        let wanted = Settings.noiseReduction
+        var problem = openMicrophone(wanted)
+        noiseReductionOn = wanted && problem == nil
+        noiseReductionFailed = wanted && problem != nil
+        if noiseReductionFailed {
+            closeMicrophone()
+            problem = openMicrophone(false)
+        }
+        if let problem {
+            publishError(problem)
+            return
+        }
+        standbyOn = true
+        startHeartbeat()
+    }
+
+    func startAudio(noiseReduction: Bool) -> String? {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .default,
@@ -127,41 +171,53 @@ final class RecordingEngine: NSObject, ObservableObject {
             try session.setPreferredSampleRate(16000)
             try session.setActive(true)
         } catch {
-            publishError("音訊 session 啟動失敗：\(error.localizedDescription)")
-            return
+            return "音訊 session 啟動失敗：\(error.localizedDescription)"
         }
 
         let input = engine.inputNode
+        // 只能在引擎停止時切換，而且會改變收音格式，所以要在讀格式之前做
+        if input.isVoiceProcessingEnabled != noiseReduction {
+            do {
+                try input.setVoiceProcessingEnabled(noiseReduction)
+            } catch {
+                return "降噪切換失敗：\(error.localizedDescription)"
+            }
+        }
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                                sampleRate: 16000, channels: 1,
                                                interleaved: true),
-              let conv = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            publishError("音訊格式轉換器建立失敗")
-            return
+              // 降噪開啟後可能變成好幾個聲道，只取第一個（處理過的人聲）
+              let sourceFormat = noiseReduction
+                ? AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 1) : inputFormat,
+              !noiseReduction || (inputFormat.commonFormat == .pcmFormatFloat32 && !inputFormat.isInterleaved),
+              let conv = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
+            return "音訊格式轉換器建立失敗"
         }
         tapFormat = inputFormat
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer, converter: conv)
+            guard let self, let mono = noiseReduction ? Self.firstChannel(of: buffer) : buffer,
+                  let audio = Self.convert(mono, with: conv) else { return }
+            self.ingest(audio.bytes, loudness: audio.loudness)
         }
         engine.prepare()
         do {
             try engine.start()
-            standbyOn = true
-            startHeartbeat()
+            return nil
         } catch {
-            publishError("錄音引擎啟動失敗：\(error.localizedDescription)")
+            return "錄音引擎啟動失敗：\(error.localizedDescription)"
         }
     }
 
     private func stopEngine() {
+        restartAfterDictation = false
         if isRecording { endDictation() }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        closeMicrophone()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         standbyOn = false
+        noiseReductionOn = false
         resumeAfterInterruption = false
         heartbeatTimer?.invalidate()
         SharedStore.stopBeat()
@@ -207,11 +263,12 @@ final class RecordingEngine: NSObject, ObservableObject {
     }
 
     // MARK: - 音訊處理：轉 16kHz mono PCM16，約 100ms 一包送 ASR
-    private func handleBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
+    static func convert(_ buffer: AVAudioPCMBuffer,
+                        with converter: AVAudioConverter) -> (bytes: Data, loudness: Float)? {
         let ratio = 16000.0 / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
         guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat,
-                                         frameCapacity: capacity) else { return }
+                                         frameCapacity: capacity) else { return nil }
         var fed = false
         var convError: NSError?
         converter.convert(to: out, error: &convError) { _, status in
@@ -221,21 +278,33 @@ final class RecordingEngine: NSObject, ObservableObject {
             return buffer
         }
         guard convError == nil, out.frameLength > 0,
-              let channel = out.int16ChannelData else { return }
-        let bytes = Data(bytes: channel[0], count: Int(out.frameLength) * 2)
-        let loudness = Self.level(of: channel[0], count: Int(out.frameLength))
-        ingest(bytes, loudness: loudness)
+              let channel = out.int16ChannelData else { return nil }
+        return (Data(bytes: channel[0], count: Int(out.frameLength) * 2),
+                level(of: channel[0], count: Int(out.frameLength)))
+    }
+
+    static func firstChannel(of buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard buffer.format.channelCount > 1 else { return buffer }
+        guard let source = buffer.floatChannelData,
+              let format = AVAudioFormat(standardFormatWithSampleRate: buffer.format.sampleRate, channels: 1),
+              let mono = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength),
+              let target = mono.floatChannelData else { return nil }
+        mono.frameLength = buffer.frameLength
+        target[0].update(from: source[0], count: Int(buffer.frameLength))
+        return mono
     }
 
     func ingest(_ bytes: Data, loudness: Float) {
         audioQueue.async {
-            guard let sink = self.sink else { return }  // 待命時丟棄
-            self.pcmBuffer.append(bytes)
+            guard self.collecting else { return }  // 待命時丟棄
             self.retainedPCM.append(bytes)
-            // 3200 bytes = 100ms @16kHz PCM16 mono
-            while self.pcmBuffer.count >= 3200 {
-                sink.sendAudio(Data(self.pcmBuffer.prefix(3200)))
-                self.pcmBuffer.removeFirst(3200)
+            if let sink = self.sink {
+                self.pcmBuffer.append(bytes)
+                // 3200 bytes = 100ms @16kHz PCM16 mono
+                while self.pcmBuffer.count >= 3200 {
+                    sink.sendAudio(Data(self.pcmBuffer.prefix(3200)))
+                    self.pcmBuffer.removeFirst(3200)
+                }
             }
             DispatchQueue.main.async {
                 if self.isRecording { self.updateLevel(loudness) }
@@ -244,29 +313,46 @@ final class RecordingEngine: NSObject, ObservableObject {
     }
 
     // MARK: - 聽寫流程
-    func beginDictation() {
+    /// context 只有鍵盤開始的錄音才有；App 內和動作按鈕不帶，免得送出別的輸入框的文字。
+    func beginDictation(context: InputContext? = nil) {
         guard !isRecording else { return }
         guard AVAudioApplication.shared.recordPermission == .granted else {
-            withPermission { self.beginDictation() }
+            withPermission { self.beginDictation(context: context) }
             return
         }
         if !standbyOn { startEngine() }
         guard standbyOn else { return }
-        startSession()
+        startSession(context: context)
     }
 
-    func startSession() {
+    func startSession(context: InputContext? = nil) {
         sessionID = UUID().uuidString
+        self.context = context
+        request = ASRRequest(model: Settings.asrModel, context: context?.before ?? "")
         lastPartialAt = 0
+        reconnects = 0
+        lastFailure = ""
         retrying = false
+        asrDone = false
         autoCopied = false
         refineTask = nil   // 上一句還在整理就讓它跑完，不取消
         var s = DictationState()
         s.phase = .recording
         s.sessionID = sessionID
+        s.asrModel = request.model
         publish(s)
 
-        let client = QwenASRClient()
+        isRecording = true
+        audioQueue.sync {
+            retainedPCM.removeAll()
+            collecting = true
+        }
+        connect()
+    }
+
+    /// 開一條辨識連線。錄到一半重連時，先把前面錄好的補送過去，再接著即時送。
+    private func connect() {
+        let client = QwenASRClient(request)
         client.onPartial = { [weak self, weak client] text in
             DispatchQueue.main.async {
                 // 按結束之後還會收到最後幾個字，收尾期間也要繼續收
@@ -284,43 +370,89 @@ final class RecordingEngine: NSObject, ObservableObject {
                 self.handleFinal(transcript)
             }
         }
-        client.onError = { [weak self, weak client] msg in
+        client.onError = { [weak self, weak client] failure in
             DispatchQueue.main.async {
-                // 已經拿到逐字稿之後才斷線，不影響結果
-                guard let self, self.asr === client, !self.retrying,
-                      self.state.phase == .recording || self.state.phase == .finalizing else { return }
-                let pcm = self.audioQueue.sync { () -> Data in
-                    self.sink = nil
-                    return self.retainedPCM
-                }
-                // 串流失敗：用保留的完整錄音重送一次，不讓文字消失
-                if !pcm.isEmpty {
-                    self.isRecording = false
-                    var st = self.state; st.phase = .finalizing
-                    if st.stopAt == 0 { st.stopAt = Date().timeIntervalSince1970 }
-                    self.publish(st)
-                    self.updateLevel(0)
-                    self.retrying = true
-                    let sid = self.sessionID
-                    QwenASRClient.transcribeOnce(pcm: pcm) { [weak self] text in
-                        // 重送期間原本的連線可能已經補上結果
-                        guard let self, self.sessionID == sid, self.state.phase == .finalizing else { return }
-                        if let text, !text.isEmpty { self.handleTranscript(text) } else { self.publishError(msg) }
-                    }
-                } else {
-                    self.isRecording = false
-                    self.publishError(msg)
-                }
+                guard let self, self.asr === client, !self.retrying else { return }
+                self.handleFailure(failure)
             }
         }
         asr = client
-        isRecording = true
         audioQueue.sync {
-            pcmBuffer.removeAll()
-            retainedPCM.removeAll()
+            var offset = 0
+            while retainedPCM.count - offset >= 3200 {
+                client.sendAudio(retainedPCM.subdata(in: offset..<offset + 3200))
+                offset += 3200
+            }
+            pcmBuffer = retainedPCM.subdata(in: offset..<retainedPCM.count)
             sink = client
         }
         client.start()
+    }
+
+    private func handleFailure(_ failure: ASRFailure) {
+        // 已經拿到逐字稿之後才斷線，不影響結果
+        guard state.phase == .recording || state.phase == .finalizing else {
+            asrDone = true
+            return
+        }
+        lastFailure = failure.message
+        let refusedAgain = failure.kind == .rejected && request == .fallback
+        if failure.kind == .rejected { useFallback() }
+        guard state.phase == .recording else {
+            resend()
+            return
+        }
+        asr = nil
+        audioQueue.sync { sink = nil }
+        if failure.kind == .unauthorized {
+            // 講再久也不會有結果，馬上說
+            isRecording = false
+            audioQueue.sync { collecting = false }
+            updateLevel(0)
+            publishError(failure.message)
+            return
+        }
+        // 使用者還在講，不打斷：聲音繼續留著，背後重連；連不上就等講完再整段重送
+        guard !refusedAgain, reconnects < 3 else { return }
+        let delay = failure.kind == .rejected ? 0 : 0.5 * Double(reconnects + 1)
+        reconnects += 1
+        let sid = sessionID
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.sessionID == sid, self.isRecording, self.asr == nil else { return }
+            self.connect()
+        }
+    }
+
+    private func useFallback() {
+        request = .fallback
+        var s = state
+        s.asrModel = request.model
+        s.usedFallback = true
+        publish(s)
+    }
+
+    /// 用保留的完整錄音重送。原本的設定再試一次，還是不行就退回舊模型，不讓整句消失。
+    private func resend() {
+        retrying = true
+        let pcm = audioQueue.sync { retainedPCM }
+        guard !pcm.isEmpty else {
+            publishError(lastFailure)
+            return
+        }
+        let sid = sessionID
+        QwenASRClient.transcribeOnce(pcm: pcm, request: request) { [weak self] text in
+            // 重送期間原本的連線可能已經補上結果
+            guard let self, self.sessionID == sid, self.state.phase == .finalizing else { return }
+            if let text {
+                self.asrDone = true
+                self.handleTranscript(text)
+            } else if self.request != .fallback {
+                self.useFallback()
+                self.resend()
+            } else {
+                self.publishError(self.lastFailure)
+            }
+        }
     }
 
     func endDictation() {
@@ -331,15 +463,24 @@ final class RecordingEngine: NSObject, ObservableObject {
             if !pcmBuffer.isEmpty { sink?.sendAudio(pcmBuffer) }
             pcmBuffer.removeAll()
             sink = nil
+            collecting = false
         }
         var s = state
         s.phase = .finalizing
         s.stopAt = Date().timeIntervalSince1970
         publish(s)
-        // 靜音尾巴 300ms 幫伺服器判定句子結束，final 回得更快
-        asr?.sendAudio(Data(count: 9600))
-        asr?.finish()
-        settle(sessionID)
+        if let asr {
+            // 靜音尾巴 300ms 幫伺服器判定句子結束，final 回得更快
+            asr.sendAudio(Data(count: 9600))
+            asr.finish()
+            settle(sessionID)
+        } else {
+            resend()   // 講到一半斷線，還沒連回來
+        }
+        if restartAfterDictation {
+            restartAfterDictation = false
+            restartEngine()
+        }
     }
 
     /// 等最後幾個字：正式結果一到就用；太慢時，等即時文字停止變動再往下走。
@@ -351,7 +492,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         let enough = Settings.refineEnabled ? 0.8 : 3
         if state.partialText.isEmpty, now - state.stopAt > 15 {
             // 真的沒說話時伺服器會回空的結果；等到這時候都沒消息是連線卡住，用錄音重送
-            asr?.onError?("網路太慢，再說一次")
+            asr?.onError?(ASRFailure(kind: .connection, message: "網路太慢，再說一次"))
         } else if !state.partialText.isEmpty, quiet >= enough || now - state.stopAt > 4 {
             handleTranscript(state.partialText)
         } else {
@@ -366,6 +507,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     }
 
     private func handleFinal(_ transcript: String) {
+        asrDone = true
         let text = Self.normalized(transcript)
         if state.phase == .refining, !text.isEmpty, text != state.transcript {
             // 剛才先用即時文字去整理，正式結果比較完整，改用它重新整理
@@ -404,6 +546,8 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     private func refine(_ transcript: String) {
         let sid = sessionID
+        let context = self.context
+        let stopAt = state.stopAt
         refineTask?.cancel()
         refineTask = Task { @MainActor in
             var refined = ""
@@ -411,13 +555,18 @@ final class RecordingEngine: NSObject, ObservableObject {
             do {
                 refined = try await RefineClient.refine(
                     transcript: transcript,
-                    contextBefore: SharedStore.contextBefore,
-                    contextAfter: SharedStore.contextAfter,
+                    context: context,
                     vocabulary: SharedStore.vocabulary
                 ) { _ in }
                 if refined.isEmpty { failure = "整理結果是空的" }
             } catch {
                 failure = error.localizedDescription
+            }
+            // 中途停頓過的話，剛才可能只先整理到前半段；正式結果還沒到就等一下再收尾，
+            // 到了而且比較完整，handleFinal 會取消這次、整段重新整理
+            while !Task.isCancelled, !self.asrDone, self.sessionID == sid,
+                  Date().timeIntervalSince1970 - stopAt < 5 {
+                try? await Task.sleep(for: .milliseconds(50))
             }
             guard !Task.isCancelled else { return }
             guard self.sessionID == sid else {

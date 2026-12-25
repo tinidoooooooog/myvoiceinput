@@ -1,5 +1,44 @@
 import Foundation
 
+/// 一次辨識要用的模型與參數。斷線重連、重送都帶同一份。
+struct ASRRequest: Equatable {
+    var model: String
+    var context = ""
+    /// 退回舊模型時只送最基本的參數，確定能用最重要
+    var basic = false
+
+    static let fallback = ASRRequest(model: Settings.legacyASRModel, basic: true)
+
+    init(model: String, context: String = "", basic: Bool = false) {
+        self.model = model
+        self.basic = basic
+        // 每輪上限 400 字，超過時伺服器砍的是尾巴（最靠近游標的字），所以自己先取最後一段
+        self.context = String(context.trimmingCharacters(in: .whitespacesAndNewlines).suffix(200))
+    }
+
+    var parameters: [String: Any] {
+        var p: [String: Any] = ["format": "pcm", "sample_rate": 16000]
+        guard !basic else { return p }
+        let isMessage = model.hasPrefix(Settings.defaultASRModel)
+        // 這個模型預設不回即時文字，要自己開才能邊講邊出字
+        if isMessage { p["intermediate_result_enabled"] = true }
+        // 預設是會議室那種遠距收音；手機拿在手上要用近距離
+        if isMessage || model.hasPrefix(Settings.legacyASRModel) { p["vad_model"] = "near_meeting_16k" }
+        return p
+    }
+
+    var input: [String: Any] {
+        guard !basic, !context.isEmpty, model.hasPrefix("qwen-audio-3") else { return [:] }
+        return ["context": [["role": "user", "content": [["type": "input_text", "text": context]]]]]
+    }
+}
+
+struct ASRFailure {
+    enum Kind { case connection, rejected, unauthorized }
+    var kind: Kind
+    var message: String
+}
+
 /// 阿里雲百煉 Qwen ASR 即時辨識（WebSocket run-task 協議）。
 /// 流程：連線（Bearer key）→ run-task → task-started → binary PCM 封包
 ///       → result-generated（partial / sentence_end）→ finish-task → task-finished
@@ -7,7 +46,9 @@ import Foundation
 final class QwenASRClient: NSObject {
     var onPartial: ((String) -> Void)?          // 目前累積全文（含未定稿句）
     var onFinal: ((String) -> Void)?            // 全部定稿
-    var onError: ((String) -> Void)?
+    var onError: ((ASRFailure) -> Void)?
+
+    private let request: ASRRequest
 
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
@@ -19,6 +60,8 @@ final class QwenASRClient: NSObject {
     private var currentPartial = ""
     private var completed = false               // 已收到結束或失敗，之後的斷線不算錯誤
     private let queue = DispatchQueue(label: "voiceinput.asr")
+
+    init(_ request: ASRRequest) { self.request = request }
 
     deinit { session?.invalidateAndCancel() }
 
@@ -33,7 +76,7 @@ final class QwenASRClient: NSObject {
 
     private func open() {
         let key = Settings.asrKey
-        guard !key.isEmpty else { fail("還沒填 API Key"); return }
+        guard !key.isEmpty else { fail("還沒填 API Key", .unauthorized); return }
         guard let url = URL(string: Settings.region.asrEndpoint) else { return }
 
         var req = URLRequest(url: url)
@@ -50,10 +93,7 @@ final class QwenASRClient: NSObject {
 
     private func sendRunTask() {
         taskID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        var parameters: [String: Any] = [
-            "format": "pcm",
-            "sample_rate": 16000,
-        ]
+        var parameters = request.parameters
         let vocab = SharedStore.vocabulary
         if !vocab.isEmpty {
             // 熱詞物件：詞 -> 權重（1~5，越高越優先）
@@ -69,9 +109,9 @@ final class QwenASRClient: NSObject {
                 "task_group": "audio",
                 "task": "asr",
                 "function": "recognition",
-                "model": Settings.asrModel,
+                "model": request.model,
                 "parameters": parameters,
-                "input": [String: Any](),
+                "input": request.input,
             ],
         ]
         sendJSON(msg)
@@ -102,10 +142,15 @@ final class QwenASRClient: NSObject {
     }
 
     /// 一次連線只回報一次錯誤；斷線時每一包音訊都會失敗，不能重送好幾遍。
-    private func fail(_ message: String) {
+    private func fail(_ message: String, _ kind: ASRFailure.Kind = .connection) {
         guard !completed else { return }
         completed = true
-        onError?(message)
+        let status = (task?.response as? HTTPURLResponse)?.statusCode
+        if status == 401 || status == 403 {
+            onError?(ASRFailure(kind: .unauthorized, message: "API Key 不能用，請檢查"))
+        } else {
+            onError?(ASRFailure(kind: kind, message: message))
+        }
     }
 
     // MARK: - 接收
@@ -142,6 +187,7 @@ final class QwenASRClient: NSObject {
             let output = payload["output"] as? [String: Any] ?? [:]
             if let sentence = output["sentence"] as? [String: Any],
                let sText = sentence["text"] as? String {
+                if sentence["heartbeat"] as? Bool == true { break }
                 let ended = sentence["sentence_end"] as? Bool ?? false
                 if ended {
                     if !sText.isEmpty { finalSentences.append(sText) }
@@ -164,7 +210,7 @@ final class QwenASRClient: NSObject {
 
         case "task-failed":
             let msg = header["error_message"] as? String ?? "未知錯誤"
-            fail("ASR 失敗：\(msg)")
+            fail("ASR 失敗：\(msg)", .rejected)
 
         default:
             break
@@ -185,8 +231,9 @@ private var activeOneShots: [QwenASRClient] = []
 extension QwenASRClient {
     /// 一次性辨識（保留錄音重送用）：整段 PCM 推完 → finish → 收全文。
     /// 音訊不按即時節奏送也能用（SayIt 實測），所以直接分幀推完。
-    static func transcribeOnce(pcm: Data, completion: @escaping (String?) -> Void) {
-        let client = QwenASRClient()
+    /// 失敗回 nil；真的沒說話是空字串。
+    static func transcribeOnce(pcm: Data, request: ASRRequest, completion: @escaping (String?) -> Void) {
+        let client = QwenASRClient(request)
         var done = false
         let finishOnce: (String?) -> Void = { text in
             DispatchQueue.main.async {
@@ -196,7 +243,7 @@ extension QwenASRClient {
             }
         }
         activeOneShots.append(client)
-        client.onFinal = { finishOnce($0.isEmpty ? nil : $0) }
+        client.onFinal = { finishOnce($0) }
         client.onError = { _ in finishOnce(nil) }
         client.start()
         var offset = 0

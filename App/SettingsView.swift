@@ -9,6 +9,8 @@ struct SettingsDraft: Equatable {
     var asrModel = Settings.asrModel
     var llmModel = Settings.llmModel
     var refineEnabled = Settings.refineEnabled
+    var usesFieldContext = Settings.usesFieldContext
+    var noiseReduction = Settings.noiseReduction
     var systemPrompt = Settings.systemPrompt.isEmpty ? RefineClient.systemPrompt : Settings.systemPrompt
 
     var usesDefaultPrompt: Bool { systemPrompt == RefineClient.systemPrompt }
@@ -21,11 +23,15 @@ struct SettingsDraft: Equatable {
         Settings.asrModel = asrModel.trimmingCharacters(in: .whitespaces)
         Settings.llmModel = llmModel.trimmingCharacters(in: .whitespaces)
         Settings.refineEnabled = refineEnabled
+        Settings.usesFieldContext = usesFieldContext
+        Settings.noiseReduction = noiseReduction
+        if !usesFieldContext { SharedStore.clearContext() }
         Settings.systemPrompt = usesDefaultPrompt ? "" : systemPrompt
     }
 }
 
 struct SettingsView: View {
+    @EnvironmentObject private var engine: RecordingEngine
     @State private var draft = SettingsDraft()
     @State private var saved = SettingsDraft()
     @State private var justSaved = false
@@ -59,6 +65,7 @@ struct SettingsView: View {
                 } footer: {
                     Text("去掉贅字，改口時只留最後的說法。關掉就直接用逐字稿。")
                 }
+                ListeningSettings(draft: $draft)
                 Section {
                     Button("加入免拍字鍵盤的步驟") { showsKeyboardGuide = true }
                     NavigationLink("進階") { AdvancedSettings(draft: $draft) }
@@ -80,9 +87,28 @@ struct SettingsView: View {
     }
 
     private func save() {
+        let noiseChanged = draft.noiseReduction != saved.noiseReduction
         draft.save()
         saved = draft
+        if noiseChanged { engine.noiseReductionChanged() }
         justSaved = true
+    }
+}
+
+struct ListeningSettings: View {
+    @Binding var draft: SettingsDraft
+
+    var body: some View {
+        Section {
+            Toggle("參考輸入框前文", isOn: $draft.usesFieldContext).tint(.green)
+        } footer: {
+            Text("用鍵盤說話時，游標附近的文字會一起送到阿里雲，幫助認出人名和同音字。手機裡用一次就刪。關掉就不送。")
+        }
+        Section {
+            Toggle("降噪（實驗）", isOn: $draft.noiseReduction).tint(.green)
+        } footer: {
+            Text("吵的地方可以試試。可能會壓低其他聲音，也比較耗電。旁邊的人說話或唱歌，不一定擋得掉。")
+        }
     }
 }
 

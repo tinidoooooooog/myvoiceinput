@@ -18,9 +18,7 @@ enum Shared {
         static let heartbeat     = "engineHeartbeat"      // TimeInterval
         static let vocabulary    = "vocabulary"           // [String]
         static let historyJSON   = "history"
-        static let contextBefore = "contextBefore"
-        static let contextAfter  = "contextAfter"
-        static let hostAppID     = "hostAppID"
+        static let inputContext  = "inputContext"         // InputContext，取用一次就刪
         static let clipboardMode = "clipboardMode"        // 動作按鈕模式：結果進剪貼簿
         static let lateRefined   = "lateRefined"          // [[sessionID, 整理版]]
         static let audioLevel    = "audioLevel"           // 0...1，錄音時的即時音量
@@ -46,10 +44,20 @@ struct DictationState: Codable {
     var refinedText: String = ""
     var errorMessage: String = ""
     var updatedAt: TimeInterval = 0
+    /// 實際用來辨識的模型，以及是不是因為原本的沒接通才換的
+    var asrModel: String = ""
+    var usedFallback: Bool = false
     /// 量測：放開按鈕的時間戳（主 App 收到 stop 時）
     var stopAt: TimeInterval = 0
     var transcriptAt: TimeInterval = 0
     var refinedAt: TimeInterval = 0
+}
+
+/// 開始說話那一刻，游標前後的文字。
+struct InputContext: Codable, Equatable {
+    var before = ""
+    var after = ""
+    var savedAt: TimeInterval = Date().timeIntervalSince1970
 }
 
 enum SharedStore {
@@ -93,15 +101,27 @@ enum SharedStore {
         set { Shared.defaults.set(newValue, forKey: Shared.Key.vocabulary) }
     }
 
-    // MARK: 上下文（鍵盤寫、主 App 讀）
-    static func saveContext(before: String, after: String, hostAppID: String?) {
-        Shared.defaults.set(String(before.suffix(500)), forKey: Shared.Key.contextBefore)
-        Shared.defaults.set(String(after.prefix(200)), forKey: Shared.Key.contextAfter)
-        Shared.defaults.set(hostAppID ?? "", forKey: Shared.Key.hostAppID)
+    // MARK: 輸入框前文（鍵盤寫、主 App 讀）
+    static func saveContext(_ context: InputContext) {
+        var c = context
+        c.before = String(c.before.suffix(500))
+        c.after = String(c.after.prefix(200))
+        Shared.defaults.set(try? JSONEncoder().encode(c), forKey: Shared.Key.inputContext)
     }
-    static var contextBefore: String { Shared.defaults.string(forKey: Shared.Key.contextBefore) ?? "" }
-    static var contextAfter: String { Shared.defaults.string(forKey: Shared.Key.contextAfter) ?? "" }
-    static var hostAppID: String { Shared.defaults.string(forKey: Shared.Key.hostAppID) ?? "" }
+    static func clearContext() { Shared.defaults.removeObject(forKey: Shared.Key.inputContext) }
+    /// 取出就刪。只有鍵盤開始的錄音會呼叫；超過 5 秒的是別次留下的，不採用。
+    static func takeContext() -> InputContext? {
+        defer { clearContext() }
+        guard Settings.usesFieldContext,
+              let data = Shared.defaults.data(forKey: Shared.Key.inputContext),
+              let context = try? JSONDecoder().decode(InputContext.self, from: data),
+              abs(Date().timeIntervalSince1970 - context.savedAt) < 5 else { return nil }
+        return context
+    }
+    /// 舊版把前文一直留著，升級後清掉。
+    static func removeOldContext() {
+        for key in ["contextBefore", "contextAfter", "hostAppID"] { Shared.defaults.removeObject(forKey: key) }
+    }
 
     // MARK: 遲到的整理版（下一句已經開始錄，上一句才整理好）
     static var lateRefined: [[String]] {

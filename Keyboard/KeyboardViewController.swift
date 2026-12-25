@@ -132,13 +132,24 @@ final class KeyboardViewController: UIInputViewController {
         startedAt = Date().timeIntervalSince1970
         lastHeardAt = startedAt
         panel.showsUndo = false
-        SharedStore.saveContext(
-            before: textDocumentProxy.documentContextBeforeInput ?? "",
-            after: textDocumentProxy.documentContextAfterInput ?? "",
-            hostAppID: nil)
+        shareContext()
         DarwinNotify.post(Shared.Notify.startDictation)
         tapHaptic.impactOccurred()
         panel.render(.recording(seconds: 0, quiet: false))
+    }
+
+    /// 密碼欄系統會換成自己的鍵盤；驗證碼、信用卡這類有標示的欄位也不送。
+    private func shareContext() {
+        let secret: [UITextContentType] = [.password, .newPassword, .oneTimeCode, .creditCardNumber]
+        let type = textDocumentProxy.textContentType ?? nil
+        guard Settings.usesFieldContext, textDocumentProxy.isSecureTextEntry != true,
+              !secret.contains(where: { $0 == type }) else {
+            SharedStore.clearContext()
+            return
+        }
+        SharedStore.saveContext(InputContext(
+            before: textDocumentProxy.documentContextBeforeInput ?? "",
+            after: textDocumentProxy.documentContextAfterInput ?? ""))
     }
 
     private func stopRecording() {

@@ -23,6 +23,17 @@ enum Settings {
         }
     }
 
+    static let defaultASRModel = "qwen-audio-3.1-asr-flash-message"
+    /// 舊的預設。新模型被拒絕時退回這個，參數也用最基本的。
+    static let legacyASRModel = "qwen-audio-3.1-asr-flash-streaming"
+
+    /// 舊版按「儲存」會把當時的預設模型一起存下來。只換一次；之後使用者自己改回舊模型就尊重。
+    static func migrateASRModel() {
+        guard !d.bool(forKey: "asrModelMoved") else { return }
+        if d.string(forKey: "asrModel") == legacyASRModel { d.removeObject(forKey: "asrModel") }
+        d.set(true, forKey: "asrModelMoved")
+    }
+
     enum Region: String, CaseIterable {
         case beijing = "北京"
         case singapore = "新加坡"
@@ -47,8 +58,12 @@ enum Settings {
         set { d.set(newValue.rawValue, forKey: "region") }
     }
     static var asrModel: String {
-        get { d.string(forKey: "asrModel") ?? "qwen-audio-3.1-asr-flash-streaming" }
-        set { d.set(newValue, forKey: "asrModel") }
+        get { d.string(forKey: "asrModel") ?? defaultASRModel }
+        set {
+            // 沒改過就不存，之後換預設才跟得上
+            if newValue.isEmpty || newValue == defaultASRModel { d.removeObject(forKey: "asrModel") }
+            else { d.set(newValue, forKey: "asrModel") }
+        }
     }
     static var llmModel: String {
         get { d.string(forKey: "llmModel") ?? "qwen3.8-flash" }
@@ -61,6 +76,16 @@ enum Settings {
     static var refineEnabled: Bool {
         get { d.object(forKey: "refineEnabled") as? Bool ?? true }
         set { d.set(newValue, forKey: "refineEnabled") }
+    }
+    /// 用鍵盤說話時，把游標附近的文字一起送去辨識和整理
+    static var usesFieldContext: Bool {
+        get { d.object(forKey: "usesFieldContext") as? Bool ?? true }
+        set { d.set(newValue, forKey: "usesFieldContext") }
+    }
+    /// 系統的語音處理（降噪、回音消除）。實驗功能，預設關
+    static var noiseReduction: Bool {
+        get { d.bool(forKey: "noiseReduction") }
+        set { d.set(newValue, forKey: "noiseReduction") }
     }
     /// ASR 與 LLM 共用同一把 DashScope key（預設開）
     static var sharedKey: Bool {

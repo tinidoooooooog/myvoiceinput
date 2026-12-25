@@ -17,8 +17,7 @@ enum RefineClient {
 
     /// 串流整理。onDelta 收到累積全文；完成回傳全文。
     static func refine(transcript: String,
-                       contextBefore: String,
-                       contextAfter: String,
+                       context: InputContext?,
                        vocabulary: [String],
                        onDelta: @escaping (String) -> Void) async throws -> String {
         let key = Settings.llmKey
@@ -32,8 +31,8 @@ enum RefineClient {
         if !vocabulary.isEmpty {
             userContent += "【專有名詞表，出現同音字時優先用這些寫法】\(vocabulary.joined(separator: "、"))\n"
         }
-        if !contextBefore.isEmpty || !contextAfter.isEmpty {
-            userContent += "【輸入框上下文，僅供理解語意與專有名詞，不要輸出】…\(contextBefore)【游標在此】\(contextAfter)…\n"
+        if let context, !(context.before + context.after).isEmpty {
+            userContent += "【輸入框上下文，僅供理解語意與專有名詞，不要輸出】…\(context.before)【游標在此】\(context.after)…\n"
         }
         userContent += "【逐字稿】\n\(transcript)"
 
@@ -84,6 +83,22 @@ enum RefineClient {
         guard finishReason == "stop" else {
             throw NSError(domain: "Refine", code: 3, userInfo: [NSLocalizedDescriptionKey: "整理結果不完整"])
         }
-        return full.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refined = full.trimmingCharacters(in: .whitespacesAndNewlines)
+        if repeatsContext(refined, transcript: transcript, before: context?.before ?? "") {
+            throw NSError(domain: "Refine", code: 4, userInfo: [NSLocalizedDescriptionKey: "整理結果重複了前文"])
+        }
+        return refined
+    }
+
+    /// 整理版開頭是不是把游標前的文字又寫了一次（6 個字以上，而且這次沒講到）。
+    static func repeatsContext(_ refined: String, transcript: String, before: String) -> Bool {
+        func bare(_ s: String) -> String { s.filter { $0.isLetter || $0.isNumber } }
+        let refined = bare(refined), spoken = bare(transcript), before = bare(before)
+        let longest = min(refined.count, before.count)
+        guard longest >= 6 else { return false }
+        return (6...longest).contains { count in
+            let head = String(refined.prefix(count))
+            return before.hasSuffix(head) && !spoken.contains(head)
+        }
     }
 }

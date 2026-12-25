@@ -23,6 +23,9 @@ struct UIPreview: View {
         case "app-history": RootView(tab: .history)
         case "app-vocabulary": RootView(tab: .vocabulary)
         case "app-settings": RootView(tab: .settings)
+        case "app-listening": NavigationStack {
+            Form { ListeningSettings(draft: .constant(SettingsDraft())) }.navigationTitle("設定")
+        }
         case "app-guide": KeyboardGuide()
         default: KeyboardStage(name: name)
         }
@@ -55,6 +58,7 @@ struct UIPreview: View {
             state.stopAt = 1
             state.transcriptAt = 1.6
             state.refinedAt = 2.4
+            state.asrModel = Settings.asrModel
         }
         RecordingEngine.shared.state = state
     }

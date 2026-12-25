@@ -103,6 +103,10 @@ struct SpeakView: View {
                  ? "可以到其他 App 用免拍字鍵盤說話了。橘色麥克風燈會亮著，沒按下麥克風時的聲音不會存、也不會送出。"
                  : "打開後，才能在其他 App 用免拍字鍵盤說話。")
                 .font(.subheadline).foregroundStyle(.secondary)
+            if engine.standbyOn, engine.noiseReductionOn || engine.noiseReductionFailed {
+                Text(engine.noiseReductionOn ? "降噪已開啟。" : "降噪沒開成功，現在用一般收音。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
         }
         .modifier(Card())
     }
@@ -137,6 +141,7 @@ struct SpeakView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(engine.state.transcript)
                         Text(timing).monospacedDigit()
+                        if !engine.state.asrModel.isEmpty { Text(modelNote) }
                     }
                     .font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -170,6 +175,11 @@ struct SpeakView: View {
         let s = engine.state
         func seconds(_ t: TimeInterval) -> String { t > 0 ? String(format: "%.1f 秒", t - s.stopAt) : "—" }
         return "停止後 \(seconds(s.transcriptAt)) 出逐字稿，\(seconds(s.refinedAt)) 整理好"
+    }
+
+    private var modelNote: String {
+        let used = engine.state.asrModel
+        return engine.state.usedFallback ? "設定的模型沒接通，這次改用 \(used)" : "辨識模型：\(used)"
     }
 
     private var isCopied: Bool { copied || engine.autoCopied }

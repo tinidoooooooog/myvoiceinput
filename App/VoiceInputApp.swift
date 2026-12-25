@@ -2,7 +2,11 @@ import SwiftUI
 
 @main
 struct VoiceInputApp: App {
-    init() { Settings.migratePlaintextKeys() }
+    init() {
+        Settings.migratePlaintextKeys()
+        Settings.migrateASRModel()
+        SharedStore.removeOldContext()
+    }
 
     var body: some Scene {
         WindowGroup {
