@@ -17,6 +17,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var converter: AVAudioConverter?
     private var asr: QwenASRClient?
     private var pcmBuffer = Data()
+    private var retainedPCM = Data()   // 完整錄音保留，串流失敗時重送
     private var heartbeatTimer: Timer?
     private var observers: [AnyObject] = []
     private var sessionID = ""
@@ -108,6 +109,7 @@ final class RecordingEngine: NSObject, ObservableObject {
               let channel = out.int16ChannelData else { return }
         let bytes = Data(bytes: channel[0], count: Int(out.frameLength) * 2)
         pcmBuffer.append(bytes)
+        retainedPCM.append(bytes)
         // 3200 bytes = 100ms @16kHz PCM16 mono
         while pcmBuffer.count >= 3200 {
             let chunk = pcmBuffer.prefix(3200)
@@ -124,6 +126,7 @@ final class RecordingEngine: NSObject, ObservableObject {
 
         sessionID = UUID().uuidString
         pcmBuffer.removeAll()
+        retainedPCM.removeAll()
         var s = DictationState()
         s.phase = .recording
         s.sessionID = sessionID
@@ -143,8 +146,24 @@ final class RecordingEngine: NSObject, ObservableObject {
         }
         client.onError = { [weak self] msg in
             DispatchQueue.main.async {
-                self?.isRecording = false
-                self?.publishError(msg)
+                guard let self else { return }
+                // 串流失敗：用保留的完整錄音重送一次，不讓文字消失
+                if !self.retainedPCM.isEmpty, self.state.phase == .recording || self.state.phase == .finalizing {
+                    self.isRecording = false
+                    var st = self.state; st.phase = .finalizing
+                    if st.stopAt == 0 { st.stopAt = Date().timeIntervalSince1970 }
+                    self.publish(st)
+                    let pcm = self.retainedPCM
+                    QwenASRClient.transcribeOnce(pcm: pcm) { [weak self] text in
+                        DispatchQueue.main.async {
+                            if let text, !text.isEmpty { self?.handleTranscript(text) }
+                            else { self?.publishError(msg) }
+                        }
+                    }
+                } else {
+                    self.isRecording = false
+                    self.publishError(msg)
+                }
             }
         }
         asr = client
@@ -163,10 +182,12 @@ final class RecordingEngine: NSObject, ObservableObject {
         s.phase = .finalizing
         s.stopAt = Date().timeIntervalSince1970
         publish(s)
+        // 靜音尾巴 300ms 幫伺服器判定句子結束，final 回得更快
+        asr?.sendAudio(Data(count: 9600))
         asr?.finish()
-        // 保險：ASR 5 秒沒回 final 就用 partial 當逐字稿
+        // 速度優先：ASR final 常慢 2 秒以上，600ms 沒回就用 partial 當逐字稿先走整理
         let sid = sessionID
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.sessionID == sid, self.state.phase == .finalizing else { return }
             self.handleTranscript(self.state.partialText)
         }

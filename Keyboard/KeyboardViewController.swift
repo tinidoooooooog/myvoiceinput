@@ -193,7 +193,10 @@ final class KeyboardViewController: UIInputViewController {
                 partialLabel.text = ""
             }
         case .error:
-            statusLabel.text = s.errorMessage
+            // fallback：已有文字就放剪貼簿，不讓它消失
+            let salvage = !s.refinedText.isEmpty ? s.refinedText : s.transcript
+            if !salvage.isEmpty { UIPasteboard.general.string = salvage }
+            statusLabel.text = salvage.isEmpty ? s.errorMessage : "已複製到剪貼簿，長按貼上"
             micButton.backgroundColor = .systemBlue
             micButton.setTitle("🎤 按住說話", for: .normal)
         case .idle:
