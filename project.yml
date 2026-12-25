@@ -84,3 +84,21 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.keyboard
         TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: true
+
+  # 只給 UI check 用，不屬於 VoiceInput scheme，不會進 TestFlight
+  KeyboardHarness:
+    type: application
+    platform: iOS
+    sources:
+      - Harness
+      - Shared
+      - path: Keyboard/KeyboardViewController.swift
+    info:
+      path: Harness/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.harness

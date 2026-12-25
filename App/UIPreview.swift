@@ -24,7 +24,6 @@ struct UIPreview: View {
         case "app-vocabulary": RootView(tab: .vocabulary)
         case "app-settings": RootView(tab: .settings)
         case "app-guide": KeyboardGuide()
-        case "kb-real": RealKeyboardHost()
         default: KeyboardStage(name: name)
         }
     }
@@ -180,19 +179,6 @@ private struct PanelHost: UIViewRepresentable {
     func updateUIView(_ view: KeyboardPanelView, context: Context) {
         view.render(screen)
         view.showsUndo = showsUndo
-    }
-}
-
-private struct RealKeyboardHost: View {
-    @State private var text = ""
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        VStack {
-            TextField("真正的鍵盤擴充", text: $text).textFieldStyle(.roundedBorder).focused($focused).padding()
-            Spacer()
-        }
-        .onAppear { focused = true }
     }
 }
 #endif

@@ -10,7 +10,7 @@ struct SpeakView: View {
     @State private var hasKey = !Settings.asrKey.isEmpty
     @State private var keyboardReady = Shared.defaults.bool(forKey: Shared.Key.keyboardReady)
     @State private var showsKeyboardGuide = false
-    @State private var stamping = false
+    @State private var stampedSession = ""
     @State private var copied = false
 
     private var micReady: Bool { engine.micPermission == .granted }
@@ -40,17 +40,19 @@ struct SpeakView: View {
         .onChange(of: scenePhase) { _, new in
             if new == .active { refresh() } else if new == .background { cameFromKeyboard = false }
         }
-        .onChange(of: phase) { _, new in
-            copied = false
-            guard new == .refined || (new == .transcript && !Settings.refineEnabled) else { return }
-            stamping = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.1))
-                stamping = false
-            }
+        .onChange(of: phase) { copied = false }
+        .task(id: finishedSession) {
+            guard let finishedSession else { return }
+            try? await Task.sleep(for: .seconds(1.1))
+            if !Task.isCancelled { stampedSession = finishedSession }
         }
-        .sensoryFeedback(.success, trigger: stamping) { _, new in new }
+        .sensoryFeedback(.success, trigger: finishedSession) { _, new in new != nil }
         .sensoryFeedback(.impact, trigger: engine.isRecording)
+    }
+
+    /// 剛完成的那一次；蓋完印就不再顯示。
+    private var finishedSession: String? {
+        phase == .refined || (phase == .transcript && !Settings.refineEnabled) ? engine.state.sessionID : nil
     }
 
     private func refresh() {
@@ -186,7 +188,7 @@ struct SpeakView: View {
 
     private var orbMode: MicOrbView.Mode {
         if engine.isRecording { return .recording }
-        if stamping { return .done }
+        if let finishedSession, finishedSession != stampedSession { return .done }
         switch phase {
         case .finalizing, .refining: return .processing
         default: return hasKey ? .idle : .disabled

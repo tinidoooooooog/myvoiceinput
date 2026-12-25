@@ -1,0 +1,154 @@
+import UIKit
+
+/// 只給 UI check 用的測試 App，不會進 TestFlight。
+/// 把真的 KeyboardViewController 掛在真的輸入框上，假扮主 App 送狀態，檢查文字最後對不對。
+@main
+final class HarnessDelegate: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: session.role)
+        config.delegateClass = HarnessScene.self
+        return config
+    }
+}
+
+final class HarnessScene: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = HarnessController()
+        window.makeKeyAndVisible()
+        self.window = window
+    }
+}
+
+private final class KeyboardTextView: UITextView {
+    let keyboard = KeyboardViewController()
+    override var inputViewController: UIInputViewController? { keyboard }
+}
+
+final class HarnessController: UIViewController {
+    private let field = KeyboardTextView()
+    private var results: [String] = []
+    private var state = DictationState()
+
+    private let before = "你好，"
+    private let raw = "嗯那個明天三點，不對，四點開會"
+    private let refined = "明天4點開會"
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        field.frame = CGRect(x: 16, y: 80, width: 340, height: 160)
+        field.font = .preferredFont(forTextStyle: .title3)
+        field.backgroundColor = .secondarySystemBackground
+        view.addSubview(field)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        field.becomeFirstResponder()
+        Task { await run() }
+    }
+
+    private func run() async {
+        await wait(1.5)
+        check("鍵盤有載入", field.keyboard.viewIfLoaded?.window != nil)
+
+        await dictate()
+        send { $0.phase = .refined; $0.refinedText = self.refined }
+        await wait(0.8)
+        check("整理版換上，前文保留", field.text == before + refined)
+        press("改回逐字稿")
+        await wait(0.4)
+        check("改回逐字稿", field.text == before + raw)
+
+        await dictate()
+        press("空白")
+        send { $0.phase = .refined; $0.refinedText = self.refined }
+        await wait(0.9)
+        check("整理中打了字，不刪使用者的字", field.text == before + raw + " ")
+
+        await dictate()
+        field.selectedRange = NSRange(location: 1, length: 0)
+        send { $0.phase = .refined; $0.refinedText = self.refined }
+        await wait(0.9)
+        check("整理中移動游標，不刪使用者的字", field.text == before + raw)
+
+        await dictate()
+        send { $0.phase = .transcript; $0.errorMessage = "整理失敗" }
+        await wait(0.6)
+        check("整理失敗留逐字稿", field.text == before + raw && orb?.mode == .idle)
+
+        await start()
+        send { $0.phase = .error; $0.errorMessage = "沒聽到內容，再說一次" }
+        await wait(0.6)
+        check("沒聽到時不動文字", field.text == before && orb?.mode == .idle)
+        tapMic()
+        await wait(0.3)
+        check("出錯後點一次就能重錄", orb?.mode == .recording)
+        tapMic()
+
+        let failed = results.contains { $0.hasPrefix("FAIL") }
+        results.append(failed ? "RESULT FAIL" : "RESULT PASS")
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("results.txt")
+        try? results.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private func start() async {
+        // 等上一輪的提示收掉，並假裝主 App 還活著
+        await wait(0.6)
+        field.text = before
+        field.selectedRange = NSRange(location: (before as NSString).length, length: 0)
+        SharedStore.beat()
+        await wait(0.2)
+        tapMic()
+        state = DictationState()
+        state.sessionID = UUID().uuidString
+        send { $0.phase = .recording }
+        await wait(0.3)
+        send { $0.partialText = "嗯那個明天山點" }
+        await wait(0.3)
+        send { $0.partialText = "嗯那個明天三點，不對" }
+        await wait(0.3)
+        if orb?.mode != .recording { check("錄音中畫面", false) }
+    }
+
+    private func dictate() async {
+        await start()
+        tapMic()
+        send { $0.phase = .finalizing }
+        await wait(0.2)
+        send { $0.phase = .transcript; $0.transcript = self.raw }
+        send { $0.phase = .refining }
+        await wait(0.6)
+        if field.text != before + raw { check("逐字稿插入：\(field.text ?? "")", false) }
+    }
+
+    private func send(_ change: (inout DictationState) -> Void) {
+        SharedStore.beat()
+        change(&state)
+        SharedStore.saveState(state)
+    }
+
+    private func check(_ name: String, _ ok: Bool) {
+        results.append("\(ok ? "ok  " : "FAIL") \(name)\(ok ? "" : "｜實際：\(field.text ?? "")｜\(String(describing: orb?.mode))")")
+    }
+
+    private func wait(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
+
+    private func find<T: UIView>(_ type: T.Type, in view: UIView? = nil, where match: (T) -> Bool = { _ in true }) -> T? {
+        guard let root = view ?? field.keyboard.viewIfLoaded else { return nil }
+        if let hit = root as? T, match(hit) { return hit }
+        for child in root.subviews { if let hit = find(type, in: child, where: match) { return hit } }
+        return nil
+    }
+
+    private var orb: MicOrbView? { find(MicOrbView.self) }
+    private func tapMic() { orb?.sendActions(for: .touchUpInside) }
+    private func press(_ label: String) {
+        find(KeyButton.self) { $0.accessibilityLabel == label }?.sendActions(for: .touchUpInside)
+    }
+}
