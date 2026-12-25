@@ -50,7 +50,7 @@ iPhone 語音輸入鍵盤：點一下說話 → 雲端即時辨識 → LLM 整�
 
 1. 到 [阿里雲百煉（Model Studio）](https://bailian.console.aliyun.com/) 開通服務。台灣建議選**新加坡區域**（延遲較低），注意 key 與區域綁定，App 設定頁區域要選對應的。
 2. 主控台 → API-KEY → 建立 key，複製 `sk-...`。
-3. 確認已開通模型：`qwen-audio-3.1-asr-flash-streaming`（語音辨識）與 `qwen3.8-flash`（文字生成）。新加坡區新帳號通常有免費額度。
+3. 確認已開通模型：`qwen-audio-3.1-asr-flash-message`（語音辨識）、`qwen-audio-3.1-asr-flash-streaming`（備用的語音辨識）與 `qwen3.8-flash`（文字生成）。新加坡區新帳號通常有免費額度。
 4. 打開本 App → 設定 → 貼上 key（ASR 與 LLM 可共用同一把）→ 儲存。
 
 ## 五、啟用鍵盤
@@ -73,6 +73,6 @@ iPhone 語音輸入鍵盤：點一下說話 → 雲端即時辨識 → LLM 整�
 - **橘點常亮**：待命模式下麥克風 session 常駐，系統橘色指示燈會亮，Siri 可能被佔用。不用時在主 App 關掉待命。
 - **session 被系統回收**：iOS 記憶體壓力下主 App 可能被殺，鍵盤會顯示「開啟待命」，點一下就會打開主 App 並自動開啟，再回到原本的 App 即可。
 - **銀行類 App**：禁用第三方鍵盤的欄位（密碼欄位也會自動切回系統鍵盤），無解，用動作按鈕+剪貼簿繞。
-- **Keychain sharing**：免費簽名重簽時 keychain access group 可能被剝除，因此 key 同時存一份在 App Group 容器（明文、沙盒隔離）當 fallback。自用可接受；介意請改付費開發者帳號簽名並移除 fallback。
+- **Keychain sharing**：免費簽名重簽時 keychain access group 可能被剝除，這時 key 會改存在 App Group 容器（明文、沙盒隔離）。Keychain 能用時不留明文。自用可接受；介意請改付費開發者帳號簽名並移除 fallback。
 - **App Group**：同理，免費簽名下 App Group entitlement 由 SideStore 重寫，一般可用；若鍵盤與主 App 溝通異常，先檢查這裡。
 - 噪音環境：預設只靠辨識模型本身的抗噪，沒有開 iOS 的降噪。設定裡的「降噪（實驗）」會開啟系統語音處理，可能壓低其他聲音、較耗電。兩者都不會認聲音，旁邊有人說話或唱歌還是可能被辨識進去。
