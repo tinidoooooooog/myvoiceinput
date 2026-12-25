@@ -261,11 +261,16 @@ final class HarnessController: UIViewController {
               let data = buffer.floatChannelData else { return note("五聲道只取人聲那一軌", false) }
         buffer.frameLength = 4800
         for channel in 0..<5 { for i in 0..<4800 { data[channel][i] = channel == 0 ? 0.25 : 0.9 } }
-        guard let first = RecordingEngine.firstChannel(of: buffer),
-              let audio = RecordingEngine.convert(first, with: converter) else { return note("五聲道只取人聲那一軌", false) }
-        let samples = audio.bytes.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
-        let middle = Int(samples[samples.count / 2])
-        let ok = samples.count > 1400 && abs(middle - 8192) < 300
+        // 連送 10 包共 1 秒：重新取樣只有開頭會延遲十幾毫秒，不能每包都少一截
+        var bytes = Data()
+        for _ in 0..<10 {
+            guard let first = RecordingEngine.firstChannel(of: buffer),
+                  let audio = RecordingEngine.convert(first, with: converter) else { break }
+            bytes.append(audio.bytes)
+        }
+        let samples = bytes.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        let middle = samples.isEmpty ? 0 : Int(samples[samples.count / 2])
+        let ok = samples.count > 15600 && abs(middle - 8192) < 300
         note("五聲道只取人聲那一軌\(ok ? "" : "（\(samples.count) 個取樣，中間值 \(middle)）")", ok)
     }
 
