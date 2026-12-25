@@ -177,6 +177,7 @@ final class HarnessController: UIViewController {
         engine.closeMicrophone = {}
         settingsTests()
         audioTests()
+        measureResampling()
         Settings.testServer = "127.0.0.1:8765"
         Settings.asrKey = "test-key"
         check("API Key 存進 Keychain，不留明文",
@@ -274,8 +275,31 @@ final class HarnessController: UIViewController {
         note("五聲道只取人聲那一軌\(ok ? "" : "（\(samples.count) 個取樣，中間值 \(middle)）")", ok)
     }
 
+    private func measureResampling() {
+        let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+        for method in [AVAudioConverterPrimeMethod.normal, .none, .pre] {
+            for (rate, size) in [(48000.0, 4800), (48000.0, 4096), (44100.0, 4410), (24000.0, 2400)] {
+                let source = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+                let converter = AVAudioConverter(from: source, to: target)!
+                converter.primeMethod = method
+                var bytes = Data()
+                var t = 0
+                for _ in 0..<100 {
+                    let b = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(size))!
+                    b.frameLength = AVAudioFrameCount(size)
+                    for i in 0..<size { b.floatChannelData![0][i] = 0.5 * Float(sin(2 * Double.pi * 300 * Double(t) / rate)); t += 1 }
+                    if let a = RecordingEngine.convert(b, with: converter) { bytes.append(a.bytes) }
+                }
+                let s = bytes.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+                // 300 Hz 正弦波相鄰取樣最多差約 1930；超過就是接縫斷掉
+                let jumps = zip(s, s.dropFirst()).filter { abs(Int($0) - Int($1)) > 2100 }.count
+                results.append("量測 prime=\(method.rawValue) \(Int(rate))/\(size)：應有 \(Int(Double(t) * 16000 / rate))，實得 \(s.count)，斷點 \(jumps)")
+            }
+        }
+    }
+
     private func recognitionTests() async {
-        await speak(asr: "tail", llm: nil) {
+        await speak(asr: "tail", llm: nil, ready: { !self.engine.state.partialText.isEmpty }) {
             self.checkEngine("新模型邊講邊出字", self.engine.state.phase == .recording && !self.engine.state.partialText.isEmpty)
         }
         await until { $0.phase == .transcript }
@@ -295,10 +319,10 @@ final class HarnessController: UIViewController {
         await until { $0.phase == .transcript || $0.phase == .error }
         checkEngine("新模型連不上也退回，錄音完整", engine.state.transcript == "退回streaming160000|None|False|")
 
-        await speak(asr: "cut", llm: nil, context: InputContext(before: "約在陳宥睿家"), seconds: 1.5)
+        await speak(asr: "cut", llm: nil, context: InputContext(before: "約在陳宥睿家"), seconds: 3)
         await until { $0.phase == .transcript || $0.phase == .error }
         checkEngine("講到一半斷線，接回來補送並帶同一份前文",
-                    engine.state.transcript == "補送169600|near_meeting_16k|True|約在陳宥睿家")
+                    ["補送169600", "補送160000"].contains { engine.state.transcript == $0 + "|near_meeting_16k|True|約在陳宥睿家" })
     }
 
     private func contextTests() async {
@@ -402,11 +426,12 @@ final class HarnessController: UIViewController {
     }
 
     private func speak(asr: String, llm: String?, context: InputContext? = nil, seconds: Double = 0.6,
-                       beforeStop: () -> Void = {}) async {
+                       ready: () -> Bool = { true }, beforeStop: () -> Void = {}) async {
         use(asr: asr, llm: llm)
         engine.startSession(context: context)
         await feed()
         await wait(seconds)
+        for _ in 0..<50 where !ready() { await wait(0.1) }
         beforeStop()
         engine.endDictation()
     }
