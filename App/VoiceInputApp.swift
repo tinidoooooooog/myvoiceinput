@@ -158,6 +158,7 @@ struct SettingsView: View {
     @State private var asrModel = Settings.asrModel
     @State private var llmModel = Settings.llmModel
     @State private var refineEnabled = Settings.refineEnabled
+    @State private var systemPrompt = Settings.systemPrompt.isEmpty ? RefineClient.systemPrompt : Settings.systemPrompt
     @State private var saved = false
 
     var body: some View {
@@ -184,6 +185,14 @@ struct SettingsView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Toggle("啟用 LLM 整理", isOn: $refineEnabled)
                 }
+                Section("整理提示詞（系統提示詞）") {
+                    TextEditor(text: $systemPrompt)
+                        .frame(minHeight: 180)
+                        .font(.footnote)
+                    Button("還原預設提示詞") { systemPrompt = RefineClient.systemPrompt }
+                    Text("改完按下方儲存設定生效。整理模型照這份指示清理逐字稿。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section {
                     Button("儲存設定") {
                         Settings.asrKey = asrKey.trimmingCharacters(in: .whitespaces)
@@ -193,6 +202,7 @@ struct SettingsView: View {
                         Settings.asrModel = asrModel.trimmingCharacters(in: .whitespaces)
                         Settings.llmModel = llmModel.trimmingCharacters(in: .whitespaces)
                         Settings.refineEnabled = refineEnabled
+                        Settings.systemPrompt = systemPrompt == RefineClient.systemPrompt ? "" : systemPrompt
                         saved = true
                     }
                     if saved { Text("已儲存").foregroundStyle(.green) }

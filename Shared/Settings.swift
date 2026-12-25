@@ -39,6 +39,10 @@ enum Settings {
         get { d.string(forKey: "llmModel") ?? "qwen3.8-flash" }
         set { d.set(newValue, forKey: "llmModel") }
     }
+    static var systemPrompt: String {
+        get { d.string(forKey: "systemPrompt") ?? "" }   // 空 = 用預設
+        set { d.set(newValue, forKey: "systemPrompt") }
+    }
     static var refineEnabled: Bool {
         get { d.object(forKey: "refineEnabled") as? Bool ?? true }
         set { d.set(newValue, forKey: "refineEnabled") }

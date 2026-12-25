@@ -44,7 +44,7 @@ enum RefineClient {
             "enable_thinking": false,
             "max_tokens": 1024,
             "messages": [
-                ["role": "system", "content": systemPrompt],
+                ["role": "system", "content": Settings.systemPrompt.isEmpty ? systemPrompt : Settings.systemPrompt],
                 ["role": "user", "content": userContent],
             ],
         ]
