@@ -17,6 +17,7 @@ final class KeyboardViewController: UIInputViewController {
     private let returnButton = UIButton(type: .system)
     private let openAppButton = UIButton(type: .system)
     private var waveBars: [UIView] = []
+    private // waveRow 為屬性，待命隱藏
     private var waveTimer: Timer?
     private let pulseLayer = CAShapeLayer()
 
@@ -24,6 +25,7 @@ final class KeyboardViewController: UIInputViewController {
     private var pollTimer: Timer?
     private var activeSessionID = ""
     private var insertedTranscript = ""
+    private var insertedPartial = ""
     private var insertedRefined = ""
     private var lastTranscriptForUndo = ""
     private var isHolding = false
@@ -42,6 +44,7 @@ final class KeyboardViewController: UIInputViewController {
         activeSessionID = ""
         insertedTranscript = ""
         insertedRefined = ""
+        insertedPartial = ""
         partialLabel.text = ""
         undoButton.isHidden = true
         refreshIdleStatus()
@@ -59,13 +62,15 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - UI
     private func buildUI() {
+        // 與系統鍵盤同色，整片貼合（含圓角區），不像貼上去的長方形
         view.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
-            : UIColor(red: 0.96, green: 0.96, blue: 0.98, alpha: 1) }
+            ? UIColor(red: 0.16, green: 0.16, blue: 0.18, alpha: 1)
+            : UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1) }
 
         // 頂列
 
         undoButton.setTitle("↩︎ 逐字稿", for: .normal)
+        undoButton.setTitleColor(.secondaryLabel, for: .normal)
         undoButton.titleLabel?.font = .systemFont(ofSize: 14)
         undoButton.isHidden = true
         undoButton.addTarget(self, action: #selector(undoTapped), for: .touchUpInside)
@@ -76,6 +81,7 @@ final class KeyboardViewController: UIInputViewController {
         statusLabel.numberOfLines = 1
 
         deleteButton.setTitle("⌫", for: .normal)
+        deleteButton.setTitleColor(.secondaryLabel, for: .normal)
         deleteButton.titleLabel?.font = .systemFont(ofSize: 20)
         deleteButton.addTarget(self, action: #selector(deleteTapped), for: .touchUpInside)
 
@@ -87,10 +93,11 @@ final class KeyboardViewController: UIInputViewController {
         // partial 文字
         partialLabel.font = .systemFont(ofSize: 16)
         partialLabel.numberOfLines = 2
+        partialLabel.font = .systemFont(ofSize: 16)
         partialLabel.textAlignment = .center
 
         // 波形（錄音時跳動）
-        let waveRow = UIStackView()
+        // waveRow 為屬性，待命隱藏
         waveRow.axis = .horizontal
         waveRow.spacing = 3
         waveRow.alignment = .center
@@ -104,6 +111,7 @@ final class KeyboardViewController: UIInputViewController {
             waveRow.addArrangedSubview(bar)
         }
         waveRow.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        waveRow.alpha = 0
 
         // 大圓麥克風鍵
         micButton.setImage(Self.micIcon(), for: .normal)
@@ -120,12 +128,14 @@ final class KeyboardViewController: UIInputViewController {
         micButton.addTarget(self, action: #selector(micTapped), for: .touchUpInside)
 
         spaceButton.setTitle("空白", for: .normal)
+        spaceButton.setTitleColor(.label, for: .normal)
         spaceButton.titleLabel?.font = .systemFont(ofSize: 15)
         spaceButton.backgroundColor = .secondarySystemBackground
         spaceButton.layer.cornerRadius = 12
         spaceButton.addTarget(self, action: #selector(spaceTapped), for: .touchUpInside)
 
         returnButton.setTitle("↵", for: .normal)
+        returnButton.setTitleColor(.label, for: .normal)
         returnButton.titleLabel?.font = .systemFont(ofSize: 20)
         returnButton.backgroundColor = .secondarySystemBackground
         returnButton.layer.cornerRadius = 12
@@ -141,12 +151,14 @@ final class KeyboardViewController: UIInputViewController {
         returnButton.heightAnchor.constraint(equalToConstant: 52).isActive = true
 
         openAppButton.setTitle("開啟主 App 啟動待命模式", for: .normal)
+        openAppButton.setTitleColor(.systemBlue, for: .normal)
+        openAppButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
         openAppButton.isHidden = true
         openAppButton.addTarget(self, action: #selector(openMainApp), for: .touchUpInside)
 
         let stack = UIStackView(arrangedSubviews: [topRow, partialLabel, waveRow, bottomRow, openAppButton])
         stack.axis = .vertical
-        stack.spacing = 8
+        stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -163,7 +175,7 @@ final class KeyboardViewController: UIInputViewController {
 
         let height = NSLayoutConstraint(item: view!, attribute: .height,
                                         relatedBy: .equal, toItem: nil,
-                                        attribute: .notAnAttribute, multiplier: 1, constant: 240)
+                                        attribute: .notAnAttribute, multiplier: 1, constant: 196)
         height.priority = .defaultHigh
         view.addConstraint(height)
     }
@@ -171,6 +183,7 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - 波形動畫
     private func startWave() {
         stopWave()
+        UIView.animate(withDuration: 0.3) { self.waveRow.alpha = 1 }
         waveTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
             guard let self else { return }
             for bar in self.waveBars {
@@ -183,6 +196,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func stopWave() {
+        UIView.animate(withDuration: 0.3) { self.waveRow.alpha = 0 }
         waveTimer?.invalidate()
         waveTimer = nil
         for bar in waveBars {
@@ -226,6 +240,7 @@ final class KeyboardViewController: UIInputViewController {
         undoButton.isHidden = true
         insertedTranscript = ""
         insertedRefined = ""
+        insertedPartial = ""
         partialLabel.text = ""
         SharedStore.saveContext(
             before: textDocumentProxy.documentContextBeforeInput ?? "",
@@ -311,17 +326,26 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         switch s.phase {
-        case .recording:
-            if partialLabel.text != s.partialText {
-                partialLabel.text = s.partialText
-                partialLabel.alpha = 0.55
-                UIView.animate(withDuration: 0.25) { self.partialLabel.alpha = 1 }
+        case .recording, .finalizing:
+            // 即時逐字輸入：字幕直接寫進輸入框，新字往後加、修正就刪舊換新
+            if s.partialText != insertedPartial {
+                let common = zip(insertedPartial, s.partialText).prefix(while: { $0 == $1 }).count
+                deleteBackward(count: insertedPartial.count - common)
+                let suffix = String(s.partialText.dropFirst(common))
+                if !suffix.isEmpty { textDocumentProxy.insertText(suffix) }
+                insertedPartial = s.partialText
             }
+            partialLabel.text = ""
+            if s.phase == .finalizing { statusLabel.text = "辨識收尾中…" }
         case .finalizing:
             partialLabel.text = s.partialText
             statusLabel.text = "辨識收尾中…"
         case .transcript, .refining:
             if insertedTranscript.isEmpty, !s.transcript.isEmpty {
+                if !insertedPartial.isEmpty {
+                    deleteBackward(count: insertedPartial.count)
+                    insertedPartial = ""
+                }
                 textDocumentProxy.insertText(s.transcript)
                 insertedTranscript = s.transcript
                 lastTranscriptForUndo = s.transcript
