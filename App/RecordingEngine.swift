@@ -12,6 +12,11 @@ final class RecordingEngine: NSObject, ObservableObject {
     @Published var standbyOn = false
     @Published var isRecording = false
     @Published var state = DictationState()
+    @Published private(set) var micPermission = AVAudioApplication.shared.recordPermission
+    /// 0...1，不用 @Published：波形自己逐格讀，不必讓整個畫面重算。
+    private(set) var level: Float = 0
+    /// 動作按鈕模式：這次的結果已經自動放進剪貼簿。
+    @Published private(set) var autoCopied = false
 
     private let engine = AVAudioEngine()
     private var converter: AVAudioConverter?
@@ -21,6 +26,8 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var heartbeatTimer: Timer?
     private var observers: [AnyObject] = []
     private var sessionID = ""
+    private var resumeAfterInterruption = false
+    private var retrying = false       // 正在用保留的錄音重送，最長 20 秒
 
     private override init() {
         super.init()
@@ -30,18 +37,70 @@ final class RecordingEngine: NSObject, ObservableObject {
         observers.append(DarwinNotify.observe(Shared.Notify.stopDictation) { [weak self] in
             DispatchQueue.main.async { self?.endDictation() }
         })
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(interrupted(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    // MARK: - 麥克風權限
+    func refreshPermission() {
+        micPermission = AVAudioApplication.shared.recordPermission
+    }
+
+    private func withPermission(_ action: @escaping () -> Void) {
+        refreshPermission()
+        switch micPermission {
+        case .granted:
+            action()
+        case .undetermined:
+            AVAudioApplication.requestRecordPermission { [weak self] granted in
+                DispatchQueue.main.async {
+                    self?.refreshPermission()
+                    if granted { action() }
+                }
+            }
+        default:
+            publishError("還沒允許使用麥克風")
+        }
+    }
+
+    func requestPermission() { withPermission {} }
+
+    /// 來電、Siri 會停掉引擎。立刻停止心跳，鍵盤才不會顯示可以說話；結束後自動恢復待命。
+    @objc private func interrupted(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        DispatchQueue.main.async {
+            switch type {
+            case .began:
+                guard self.standbyOn else { return }
+                self.stopEngine()
+                self.resumeAfterInterruption = true
+            case .ended:
+                guard self.resumeAfterInterruption else { return }
+                self.startEngine()
+            @unknown default:
+                break
+            }
+        }
     }
 
     // MARK: - 待命模式（鍵盤要用之前，先在主 App 開啟）
     func setStandby(_ on: Bool) {
-        if on { startEngine() } else { stopEngine() }
+        if on {
+            guard !standbyOn else { return }
+            withPermission { self.startEngine() }
+        } else {
+            stopEngine()
+        }
     }
 
     private func startEngine() {
+        resumeAfterInterruption = false
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .default,
-                                    options: [.defaultToSpeaker, .allowBluetoothHFP])
+                                    options: Self.sessionOptions)
             try session.setPreferredSampleRate(16000)
             try session.setActive(true)
         } catch {
@@ -79,7 +138,40 @@ final class RecordingEngine: NSObject, ObservableObject {
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         standbyOn = false
+        resumeAfterInterruption = false
         heartbeatTimer?.invalidate()
+        SharedStore.stopBeat()
+        updateLevel(0)
+    }
+
+    private static var sessionOptions: AVAudioSession.CategoryOptions {
+        // Xcode 26 才有新名稱，舊版 Xcode 要用原本的
+        #if compiler(>=6.2)
+        [.defaultToSpeaker, .allowBluetoothHFP]
+        #else
+        [.defaultToSpeaker, .allowBluetooth]
+        #endif
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    func previewLevel(_ new: Float) { level = new }
+    #endif
+
+    private func updateLevel(_ new: Float) {
+        level = new
+        SharedStore.audioLevel = new
+    }
+
+    /// 說話約在 -45 到 -12 dBFS 之間，換算成 0...1 給波形用。
+    private static func level(of samples: UnsafePointer<Int16>, count: Int) -> Float {
+        guard count > 0 else { return 0 }
+        var sum: Float = 0
+        for i in 0..<count {
+            let v = Float(samples[i]) / 32768
+            sum += v * v
+        }
+        let db = 10 * log10(max(sum / Float(count), 1e-10))
+        return min(max((db + 45) / 33, 0), 1)
     }
 
     private func startHeartbeat() {
@@ -110,6 +202,10 @@ final class RecordingEngine: NSObject, ObservableObject {
         let bytes = Data(bytes: channel[0], count: Int(out.frameLength) * 2)
         pcmBuffer.append(bytes)
         retainedPCM.append(bytes)
+        let loudness = Self.level(of: channel[0], count: Int(out.frameLength))
+        DispatchQueue.main.async {
+            if self.isRecording { self.updateLevel(loudness) }
+        }
         // 3200 bytes = 100ms @16kHz PCM16 mono
         while pcmBuffer.count >= 3200 {
             let chunk = pcmBuffer.prefix(3200)
@@ -121,10 +217,16 @@ final class RecordingEngine: NSObject, ObservableObject {
     // MARK: - 聽寫流程
     func beginDictation() {
         guard !isRecording else { return }
+        guard AVAudioApplication.shared.recordPermission == .granted else {
+            withPermission { self.beginDictation() }
+            return
+        }
         if !standbyOn { startEngine() }
         guard standbyOn else { return }
 
         sessionID = UUID().uuidString
+        retrying = false
+        autoCopied = false
         pcmBuffer.removeAll()
         retainedPCM.removeAll()
         var s = DictationState()
@@ -153,6 +255,8 @@ final class RecordingEngine: NSObject, ObservableObject {
                     var st = self.state; st.phase = .finalizing
                     if st.stopAt == 0 { st.stopAt = Date().timeIntervalSince1970 }
                     self.publish(st)
+                    self.updateLevel(0)
+                    self.retrying = true
                     let pcm = self.retainedPCM
                     QwenASRClient.transcribeOnce(pcm: pcm) { [weak self] text in
                         DispatchQueue.main.async {
@@ -174,6 +278,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     func endDictation() {
         guard isRecording else { return }
         isRecording = false
+        updateLevel(0)
         if !pcmBuffer.isEmpty {
             asr?.sendAudio(pcmBuffer)
             pcmBuffer.removeAll()
@@ -188,7 +293,14 @@ final class RecordingEngine: NSObject, ObservableObject {
         // 速度優先：ASR final 常慢 2 秒以上，600ms 沒回就用 partial 當逐字稿先走整理
         let sid = sessionID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self, self.sessionID == sid, self.state.phase == .finalizing else { return }
+            guard let self, self.sessionID == sid, self.state.phase == .finalizing,
+                  !self.state.partialText.isEmpty else { return }
+            self.handleTranscript(self.state.partialText)
+        }
+        // 一個字都還沒收到就多等一下，短句才不會被當成沒說話
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.sessionID == sid, !self.retrying,
+                  self.state.phase == .finalizing else { return }
             self.handleTranscript(self.state.partialText)
         }
     }
@@ -198,6 +310,11 @@ final class RecordingEngine: NSObject, ObservableObject {
         let raw = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         // 逐字稿預設繁體：簡轉繁（不改用語，用語交給整理模型）
         let trimmed = raw.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? raw
+        guard !trimmed.isEmpty else {
+            asr = nil
+            publishError("沒聽到內容，再說一次")
+            return
+        }
         var s = state
         s.transcript = trimmed
         s.transcriptAt = Date().timeIntervalSince1970
@@ -207,7 +324,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         let clipboardMode = Shared.defaults.bool(forKey: Shared.Key.clipboardMode)
         if clipboardMode { UIPasteboard.general.string = trimmed }
 
-        guard Settings.refineEnabled, !trimmed.isEmpty else {
+        guard Settings.refineEnabled else {
             finishSession(refined: trimmed, clipboardMode: clipboardMode)
             return
         }
@@ -223,6 +340,10 @@ final class RecordingEngine: NSObject, ObservableObject {
                     vocabulary: SharedStore.vocabulary
                 ) { _ in }
                 guard self.sessionID == sid else { return }
+                guard !refined.isEmpty else {
+                    throw NSError(domain: "Refine", code: 2,
+                                  userInfo: [NSLocalizedDescriptionKey: "整理結果是空的"])
+                }
                 var st = self.state
                 st.refinedText = refined
                 st.refinedAt = Date().timeIntervalSince1970
@@ -247,6 +368,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             SharedStore.appendHistory(transcript: state.transcript, refined: refined)
         }
         if clipboardMode {
+            autoCopied = true
             Shared.defaults.set(false, forKey: Shared.Key.clipboardMode)
         }
         asr = nil
@@ -261,6 +383,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         var s = state
         s.phase = .error
         s.errorMessage = msg
+        Shared.defaults.set(false, forKey: Shared.Key.clipboardMode)
         publish(s)
     }
 }

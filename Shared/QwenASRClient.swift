@@ -19,7 +19,7 @@ final class QwenASRClient: NSObject {
 
     func start() {
         let key = Settings.asrKey
-        guard !key.isEmpty else { onError?("尚未設定 ASR API key"); return }
+        guard !key.isEmpty else { onError?("還沒填 API Key"); return }
         guard let url = URL(string: Settings.region.asrEndpoint) else { return }
 
         var req = URLRequest(url: url)

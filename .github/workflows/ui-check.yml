@@ -1,0 +1,48 @@
+name: UI check
+
+# 編譯主 App 與鍵盤，並在模擬器拍下每個畫面與動畫。不簽名、不用任何 secret、不上傳 TestFlight。
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      BUNDLE: com.chechangche.voiceinput
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Generate project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project VoiceInput.xcodeproj -scheme VoiceInput -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO | tee build.log | grep -E "error:|warning:|BUILD" 
+
+      - name: Capture screens
+        run: ./scripts/capture-ui.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-captures
+          path: |
+            captures
+            build.log
+          retention-days: 14

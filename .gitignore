@@ -16,3 +16,4 @@ xcuserdata/
 *.mobileprovision
 
 .DS_Store
+captures/

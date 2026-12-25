@@ -22,6 +22,8 @@ enum Shared {
         static let contextAfter  = "contextAfter"
         static let hostAppID     = "hostAppID"
         static let clipboardMode = "clipboardMode"        // 動作按鈕模式：結果進剪貼簿
+        static let audioLevel    = "audioLevel"           // 0...1，錄音時的即時音量
+        static let keyboardReady = "keyboardReady"        // 鍵盤曾在完整取用下開啟過
     }
 }
 
@@ -70,9 +72,18 @@ enum SharedStore {
     static func beat() {
         Shared.defaults.set(Date().timeIntervalSince1970, forKey: Shared.Key.heartbeat)
     }
+    static func stopBeat() {
+        Shared.defaults.removeObject(forKey: Shared.Key.heartbeat)
+    }
     static var engineAlive: Bool {
         let t = Shared.defaults.double(forKey: Shared.Key.heartbeat)
         return Date().timeIntervalSince1970 - t < 5
+    }
+
+    // MARK: 即時音量（主 App 寫、鍵盤的波形讀）
+    static var audioLevel: Float {
+        get { Shared.defaults.float(forKey: Shared.Key.audioLevel) }
+        set { Shared.defaults.set(newValue, forKey: Shared.Key.audioLevel) }
     }
 
     // MARK: 詞彙表

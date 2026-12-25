@@ -23,7 +23,7 @@ enum RefineClient {
                        onDelta: @escaping (String) -> Void) async throws -> String {
         let key = Settings.llmKey
         guard !key.isEmpty else { throw NSError(domain: "Refine", code: 1,
-            userInfo: [NSLocalizedDescriptionKey: "尚未設定 LLM API key"]) }
+            userInfo: [NSLocalizedDescriptionKey: "還沒填整理用的 API Key"]) }
         guard let url = URL(string: Settings.region.llmBase + "/chat/completions") else {
             throw URLError(.badURL)
         }
