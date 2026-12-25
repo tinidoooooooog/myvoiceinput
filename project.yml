@@ -10,7 +10,7 @@ settings:
     SWIFT_VERSION: "5.9"
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
-    TARGETED_DEVICE_FAMILY: "1,2"
+    TARGETED_DEVICE_FAMILY: "1"
 
 targets:
   VoiceInput:
@@ -29,7 +29,8 @@ targets:
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: 語音輸入
+        CFBundleDisplayName: 免拍字
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         NSMicrophoneUsageDescription: 語音輸入需要使用麥克風錄音，音訊串流送往你設定的雲端辨識服務。
         UIBackgroundModes:
@@ -43,7 +44,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
       - target: VoiceInputKeyboard
         embed: true
@@ -64,7 +65,7 @@ targets:
     info:
       path: Keyboard/Info.plist
       properties:
-        CFBundleDisplayName: 語音輸入鍵盤
+        CFBundleDisplayName: 免拍字鍵盤
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
