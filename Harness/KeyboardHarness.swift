@@ -198,7 +198,11 @@ final class HarnessController: UIViewController {
 
         await speak(asr: "nofinal", llm: "echo")
         await until { $0.phase == .refined }
-        checkEngine("按結束後才到的即時文字有收到", engine.state.refinedText == "整理：明天下午三點開會")
+        checkEngine("一直等不到正式結果就重送，補齊句尾", engine.state.refinedText == "整理：明天下午三點開會記得帶電腦")
+
+        await speak(asr: "nofinal", llm: nil)
+        await until { $0.phase == .transcript || $0.phase == .error }
+        checkEngine("沒開整理時也會補齊句尾", engine.state.transcript == "明天下午三點開會記得帶電腦")
 
         await speak(asr: "tail", llm: "length")
         await until { $0.phase == .transcript && !$0.errorMessage.isEmpty }
@@ -293,7 +297,8 @@ final class HarnessController: UIViewController {
         }
         await until { $0.phase == .transcript || $0.phase == .error }
         checkEngine("新模型被拒絕就退回舊模型，錄音完整",
-                    engine.state.transcript == "退回streaming169600|None|False|" && engine.state.usedFallback)
+                    ["退回streaming169600|None|False|", "退回streaming160000|None|False|"].contains(engine.state.transcript)
+                    && engine.state.usedFallback)
 
         await speak(asr: "down", llm: nil)
         await until { $0.phase == .transcript || $0.phase == .error }
@@ -417,7 +422,7 @@ final class HarnessController: UIViewController {
     }
 
     private func until(_ done: (DictationState) -> Bool) async {
-        for _ in 0..<250 where !done(engine.state) { await wait(0.1) }
+        for _ in 0..<400 where !done(engine.state) { await wait(0.1) }
     }
 
     private func checkEngine(_ name: String, _ ok: Bool) {

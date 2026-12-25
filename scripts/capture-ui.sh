@@ -38,7 +38,7 @@ xcrun simctl privacy "$UDID" grant microphone "$HARNESS"
 xcrun simctl launch "$UDID" "$HARNESS" "${LANGUAGE[@]}" >/dev/null
 RESULTS="$(xcrun simctl get_app_container "$UDID" "$HARNESS" data)/Documents/results.txt"
 sleep 6; xcrun simctl io "$UDID" screenshot captures/harness.png
-for _ in $(seq 300); do [ -f "$RESULTS" ] && break; sleep 1; done
+for _ in $(seq 420); do [ -f "$RESULTS" ] && break; sleep 1; done
 cp "$RESULTS" captures/keyboard-results.txt || { echo "::error::鍵盤測試沒有跑完"; exit 1; }
 cat captures/keyboard-results.txt
 # 模擬器能不能真的開降噪只當參考，不影響結果

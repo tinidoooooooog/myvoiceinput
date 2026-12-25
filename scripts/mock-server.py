@@ -9,10 +9,11 @@ HEAD = "明天下午三點"
 drops = 0
 hangs = 0
 cuts = 0
+nofinals = 0
 
 
 async def asr(request):
-    global drops, hangs, cuts
+    global drops, hangs, cuts, nofinals
     ws = web.WebSocketResponse()
     await ws.prepare(request)
     model, started, received, live, summary = "", False, 0, False, ""
@@ -69,10 +70,12 @@ async def asr(request):
                 await asyncio.sleep(0.5)
                 await text(HEAD + "開會")
                 if model == "nofinal":
-                    continue
+                    nofinals += 1
+                    if nofinals % 2:  # 每兩次連線有一次等不到正式結果
+                        continue
                 await asyncio.sleep(1.0)
             if model == "pause":
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(6)
                 await text("第二句", end=True)
                 await event("task-finished")
                 continue

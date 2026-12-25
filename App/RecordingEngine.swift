@@ -390,11 +390,12 @@ final class RecordingEngine: NSObject, ObservableObject {
     }
 
     private func handleFailure(_ failure: ASRFailure) {
-        // 已經拿到逐字稿之後才斷線，不影響結果
-        guard state.phase == .recording || state.phase == .finalizing else {
-            asrDone = true
+        if state.phase == .refining, !asrDone {
+            confirmTail()
             return
         }
+        // 正式結果到了之後才斷線，不影響結果
+        guard state.phase == .recording || state.phase == .finalizing else { return }
         lastFailure = failure.message
         let refusedAgain = failure.kind == .rejected && request == .fallback
         if failure.kind == .rejected { useFallback() }
@@ -449,9 +450,24 @@ final class RecordingEngine: NSObject, ObservableObject {
             } else if self.request != .fallback {
                 self.useFallback()
                 self.resend()
+            } else if !self.state.partialText.isEmpty {
+                self.asrDone = true
+                self.handleTranscript(self.state.partialText)   // 至少留下已經聽到的
             } else {
                 self.publishError(self.lastFailure)
             }
+        }
+    }
+
+    /// 已經先拿即時文字去整理，正式結果卻一直沒來：可能只有前半句，用錄音重送確認一次。
+    private func confirmTail() {
+        guard !retrying else { return }
+        retrying = true
+        let pcm = audioQueue.sync { retainedPCM }
+        let sid = sessionID
+        QwenASRClient.transcribeOnce(pcm: pcm, request: request) { [weak self] text in
+            guard let self, self.sessionID == sid, !self.asrDone else { return }
+            if let text, !text.isEmpty { self.handleFinal(text) } else { self.asrDone = true }
         }
     }
 
@@ -488,13 +504,14 @@ final class RecordingEngine: NSObject, ObservableObject {
         guard sessionID == sid, !retrying, state.phase == .finalizing else { return }
         let now = Date().timeIntervalSince1970
         let quiet = now - max(state.stopAt, lastPartialAt)
-        // 有整理的話，先送去整理，正式結果晚到再更正；不整理就沒有更正的機會，多等一下
-        let enough = Settings.refineEnabled ? 0.8 : 3
-        if state.partialText.isEmpty, now - state.stopAt > 15 {
+        let waited = now - state.stopAt
+        let heard = !state.partialText.isEmpty
+        if heard, Settings.refineEnabled, quiet >= 0.8 || waited > 4 {
+            // 先送去整理省時間，正式結果到了再更正
+            handleTranscript(state.partialText)
+        } else if waited > (heard ? 8 : 15) {
             // 真的沒說話時伺服器會回空的結果；等到這時候都沒消息是連線卡住，用錄音重送
             asr?.onError?(ASRFailure(kind: .connection, message: "網路太慢，再說一次"))
-        } else if !state.partialText.isEmpty, quiet >= enough || now - state.stopAt > 4 {
-            handleTranscript(state.partialText)
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.settle(sid) }
         }
@@ -564,8 +581,8 @@ final class RecordingEngine: NSObject, ObservableObject {
             }
             // 中途停頓過的話，剛才可能只先整理到前半段；正式結果還沒到就等一下再收尾，
             // 到了而且比較完整，handleFinal 會取消這次、整段重新整理
-            while !Task.isCancelled, !self.asrDone, self.sessionID == sid,
-                  Date().timeIntervalSince1970 - stopAt < 5 {
+            while !Task.isCancelled, !self.asrDone, self.sessionID == sid {
+                if Date().timeIntervalSince1970 - stopAt > 8 { self.confirmTail() }
                 try? await Task.sleep(for: .milliseconds(50))
             }
             guard !Task.isCancelled else { return }
