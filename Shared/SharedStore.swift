@@ -22,6 +22,7 @@ enum Shared {
         static let contextAfter  = "contextAfter"
         static let hostAppID     = "hostAppID"
         static let clipboardMode = "clipboardMode"        // 動作按鈕模式：結果進剪貼簿
+        static let lateRefined   = "lateRefined"          // [[sessionID, 整理版]]
         static let audioLevel    = "audioLevel"           // 0...1，錄音時的即時音量
         static let keyboardReady = "keyboardReady"        // 鍵盤曾在完整取用下開啟過
     }
@@ -102,6 +103,15 @@ enum SharedStore {
     static var contextAfter: String { Shared.defaults.string(forKey: Shared.Key.contextAfter) ?? "" }
     static var hostAppID: String { Shared.defaults.string(forKey: Shared.Key.hostAppID) ?? "" }
 
+    // MARK: 遲到的整理版（下一句已經開始錄，上一句才整理好）
+    static var lateRefined: [[String]] {
+        Shared.defaults.array(forKey: Shared.Key.lateRefined) as? [[String]] ?? []
+    }
+    static func addLateRefined(sessionID: String, text: String) {
+        Shared.defaults.set(Array((lateRefined + [[sessionID, text]]).suffix(5)), forKey: Shared.Key.lateRefined)
+        DarwinNotify.post(Shared.Notify.stateChanged)
+    }
+
     // MARK: 歷史
     struct HistoryItem: Codable, Identifiable {
         var id: String = UUID().uuidString
@@ -154,5 +164,10 @@ enum DarwinNotify {
     private final class ObserverBox {
         let handler: () -> Void
         init(handler: @escaping () -> Void) { self.handler = handler }
+        // 通知中心只記位址、不持有；不取消的話，鍵盤關掉後下一次通知會碰到已釋放的記憶體
+        deinit {
+            CFNotificationCenterRemoveEveryObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
+        }
     }
 }

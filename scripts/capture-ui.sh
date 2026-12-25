@@ -28,6 +28,20 @@ record() {
   kill -INT $pid; wait $pid || true
 }
 
+# 真的鍵盤控制器、輸入框與錄音引擎，加上假的辨識／整理伺服器
+python3 -m venv build/venv && build/venv/bin/pip install -q aiohttp==3.13.2
+build/venv/bin/python scripts/mock-server.py > captures/mock-server.log 2>&1 & SERVER=$!
+trap 'kill $SERVER 2>/dev/null || true' EXIT
+HARNESS=com.chechangche.voiceinput.harness
+xcrun simctl install "$UDID" build/DerivedData/Build/Products/Debug-iphonesimulator/KeyboardHarness.app
+xcrun simctl launch "$UDID" "$HARNESS" "${LANGUAGE[@]}" >/dev/null
+RESULTS="$(xcrun simctl get_app_container "$UDID" "$HARNESS" data)/Documents/results.txt"
+sleep 6; xcrun simctl io "$UDID" screenshot captures/harness.png
+for _ in $(seq 120); do [ -f "$RESULTS" ] && break; sleep 1; done
+cp "$RESULTS" captures/keyboard-results.txt || { echo "::error::鍵盤測試沒有跑完"; exit 1; }
+cat captures/keyboard-results.txt
+grep -q "RESULT PASS" captures/keyboard-results.txt
+
 open_screen app-first 8   # 第一次啟動較慢，先暖機
 for style in light dark; do
   xcrun simctl ui "$UDID" appearance $style
@@ -43,14 +57,3 @@ record app-demo light-app-demo
 xcrun simctl ui "$UDID" content_size accessibility-extra-large
 for name in kb-idle kb-access app-first app-result app-settings; do shot "$name" "large-$name"; done
 xcrun simctl ui "$UDID" content_size large
-
-# 真的鍵盤控制器＋真的輸入框，檢查換字不會刪到別的內容
-HARNESS=com.chechangche.voiceinput.harness
-xcrun simctl install "$UDID" build/DerivedData/Build/Products/Debug-iphonesimulator/KeyboardHarness.app
-xcrun simctl launch "$UDID" "$HARNESS" "${LANGUAGE[@]}" >/dev/null
-RESULTS="$(xcrun simctl get_app_container "$UDID" "$HARNESS" data)/Documents/results.txt"
-sleep 6; xcrun simctl io "$UDID" screenshot captures/harness.png
-for _ in $(seq 60); do [ -f "$RESULTS" ] && break; sleep 1; done
-cp "$RESULTS" captures/keyboard-results.txt || { echo "::error::鍵盤測試沒有跑完"; exit 1; }
-cat captures/keyboard-results.txt
-grep -q "RESULT PASS" captures/keyboard-results.txt

@@ -93,10 +93,14 @@ targets:
       - Harness
       - Shared
       - path: Keyboard/KeyboardViewController.swift
+      - path: App/RecordingEngine.swift
     info:
       path: Harness/Info.plist
       properties:
         UILaunchScreen: {}
+        NSMicrophoneUsageDescription: 測試用
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
     settings:

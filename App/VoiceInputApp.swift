@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct VoiceInputApp: App {
+    init() { Settings.migratePlaintextKeys() }
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG && targetEnvironment(simulator)

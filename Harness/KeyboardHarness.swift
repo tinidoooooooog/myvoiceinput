@@ -93,11 +93,110 @@ final class HarnessController: UIViewController {
         check("出錯後點一次就能重錄", orb?.mode == .recording)
         tapMic()
 
+        await wait(0.5)
+        await keyboardFollowUps()
+        await engineTests()
+
         let failed = results.contains { $0.hasPrefix("FAIL") }
         results.append(failed ? "RESULT FAIL" : "RESULT PASS")
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("results.txt")
         try? results.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private func keyboardFollowUps() async {
+        await dictate()
+        send { $0.transcript = self.raw + "記得帶電腦" }
+        await wait(0.6)
+        check("正式結果晚到，補上句尾", field.text == before + raw + "記得帶電腦")
+
+        await dictate()
+        let first = state.sessionID
+        tapMic()
+        state = DictationState()
+        state.sessionID = UUID().uuidString
+        send { $0.phase = .recording; $0.partialText = "第二句" }
+        await wait(0.4)
+        SharedStore.addLateRefined(sessionID: first, text: refined)
+        await wait(0.6)
+        check("連講兩句，第一句補整理", field.text == before + refined + "第二句")
+        tapMic()
+        send { $0.phase = .error; $0.errorMessage = "結束" }
+        await wait(0.5)
+
+        var calls = 0
+        do {
+            let token = DarwinNotify.observe(Shared.Notify.stateChanged) { calls += 1 }
+            _ = token
+        }
+        for _ in 0..<50 { DarwinNotify.post(Shared.Notify.stateChanged) }
+        await wait(0.3)
+        check("鍵盤關掉後不再收到通知", calls == 0)
+    }
+
+    // MARK: - 真的錄音引擎＋假伺服器（scripts/mock-server.py）
+
+    private func engineTests() async {
+        Settings.testServer = "127.0.0.1:8765"
+        Settings.asrKey = "test-key"
+        check("API Key 存進 Keychain，不留明文",
+              KeychainStore.get("asrKey") == "test-key" && Shared.defaults.string(forKey: "asrKeyFallback") == nil)
+        SharedStore.clearHistory()
+
+        await speak(asr: "count", llm: nil)
+        await until { $0.phase == .transcript }
+        checkEngine("錄音資料一個位元組都不少", engine.state.transcript == "收到169600")
+
+        await speak(asr: "tail", llm: "echo")
+        await until { $0.phase == .refined }
+        checkEngine("按結束後才到的正式結果有收到", engine.state.refinedText == "整理：明天下午三點開會記得帶電腦")
+
+        await speak(asr: "nofinal", llm: "echo")
+        await until { $0.phase == .refined }
+        checkEngine("按結束後才到的即時文字有收到", engine.state.refinedText == "整理：明天下午三點開會")
+
+        await speak(asr: "tail", llm: "length")
+        await until { $0.phase == .transcript && !$0.errorMessage.isEmpty }
+        checkEngine("整理被截斷時保留完整逐字稿",
+                    engine.state.transcript == "明天下午三點開會記得帶電腦" && engine.state.refinedText.isEmpty)
+
+        await speak(asr: "drop", llm: "echo")
+        await until { $0.phase == .refined }
+        checkEngine("斷線後用錄音重送", engine.state.refinedText == "整理：重送成功")
+
+        await speak(asr: "tail", llm: "slow")
+        await until { $0.phase == .refining && $0.transcript.hasSuffix("電腦") }
+        let first = engine.state.sessionID
+        await speak(asr: "nofinal", llm: "echo")
+        await until { $0.phase == .refined }
+        await wait(2)
+        checkEngine("連講兩句，兩句都進歷史",
+                    SharedStore.loadHistory().contains { $0.refined == "整理：明天下午三點開會記得帶電腦（慢）" }
+                    && SharedStore.lateRefined.contains([first, "整理：明天下午三點開會記得帶電腦（慢）"]))
+    }
+
+    private lazy var engine = RecordingEngine.shared
+
+    private func speak(asr: String, llm: String?) async {
+        Settings.asrModel = asr
+        Settings.refineEnabled = llm != nil
+        Settings.llmModel = llm ?? ""
+        engine.startSession()
+        // 從別的執行緒餵聲音，和真的錄音一樣
+        await Task.detached {
+            for _ in 0..<100 { await RecordingEngine.shared.ingest(Data(count: 1600), loudness: 0.5) }
+        }.value
+        await wait(0.6)
+        engine.endDictation()
+    }
+
+    private func until(_ done: (DictationState) -> Bool) async {
+        for _ in 0..<80 where !done(engine.state) { await wait(0.1) }
+    }
+
+    private func checkEngine(_ name: String, _ ok: Bool) {
+        let s = engine.state
+        results.append("\(ok ? "ok  " : "FAIL") \(name)\(ok ? "" : "｜\(s.phase)｜\(s.partialText)｜\(s.transcript)｜\(s.refinedText)｜\(s.errorMessage)")")
     }
 
     private func start(speaks: Bool = true) async {

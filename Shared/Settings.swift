@@ -10,16 +10,31 @@ import Security
 enum Settings {
     private static var d: UserDefaults { Shared.defaults }
 
+    /// UI check 的假伺服器，只有測試 App 會設定。
+    static var testServer: String?
+
+    /// 舊版的 Keychain 寫入一直失敗，金鑰都在明文備份裡；搬進 Keychain 後刪掉備份。
+    static func migratePlaintextKeys() {
+        for account in ["asrKey", "llmKey"] {
+            guard let old = d.string(forKey: account + "Fallback") else { continue }
+            if old.isEmpty || KeychainStore.set(old, for: account) {
+                d.removeObject(forKey: account + "Fallback")
+            }
+        }
+    }
+
     enum Region: String, CaseIterable {
         case beijing = "北京"
         case singapore = "新加坡"
         var asrEndpoint: String {
+            if let testServer = Settings.testServer { return "ws://\(testServer)/asr" }
             switch self {
             case .beijing:   return "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
             case .singapore: return "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"
             }
         }
         var llmBase: String {
+            if let testServer = Settings.testServer { return "http://\(testServer)/v1" }
             switch self {
             case .beijing:   return "https://dashscope.aliyuncs.com/compatible-mode/v1"
             case .singapore: return "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
@@ -80,8 +95,8 @@ enum Settings {
 
 enum KeychainStore {
     private static let service = "com.chechangche.voiceinput"
-    /// 共享 keychain access group；免費簽名可能失效，失敗時靠 App Group fallback。
-    private static let accessGroup = "com.chechangche.voiceinput.shared"
+    // 不指定 access group：系統會用 entitlement 的第一個群組（就是共享的那個）。
+    // 自己寫名稱必須含團隊代碼，少了會直接寫入失敗。
 
     /// 回傳是否成功寫入（或成功刪除空值）。失敗時呼叫端才寫明文 fallback。
     @discardableResult
@@ -90,14 +105,14 @@ enum KeychainStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: accessGroup,
         ]
         SecItemDelete(base as CFDictionary)
         guard !value.isEmpty else { return true }
         var add = base
         add[kSecValueData as String] = Data(value.utf8)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        // 讀得回來才算數，呼叫端會依此刪掉明文備份
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess && get(account) == value
     }
 
     static func get(_ account: String) -> String? {
@@ -105,7 +120,6 @@ enum KeychainStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: accessGroup,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]

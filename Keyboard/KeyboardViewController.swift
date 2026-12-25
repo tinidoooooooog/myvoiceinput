@@ -19,6 +19,8 @@ final class KeyboardViewController: UIInputViewController {
     private var insertedPartial = ""
     private var insertedRefined = ""
     private var lastTranscriptForUndo = ""
+    /// 還在整理就接著講下一句時，前面幾句的逐字稿，依序接在目前這句前面。
+    private var trail: [(session: String, text: String)] = []
     private var isRecording = false
     private var isWaiting = false        // 已停止錄音，等逐字稿或整理版
     private var touchedSinceInsert = false
@@ -121,7 +123,10 @@ final class KeyboardViewController: UIInputViewController {
         if isWaiting, insertedTranscript.isEmpty { return }
         cancelSettle()
         previousSessionID = SharedStore.loadState().sessionID
+        let unfinished = isWaiting && cursorFollows(insertedTranscript)
+            ? trail + [(activeSessionID, insertedTranscript)] : []
         resetSession()
+        trail = unfinished
         isRecording = true
         startedAt = Date().timeIntervalSince1970
         lastHeardAt = startedAt
@@ -152,6 +157,7 @@ final class KeyboardViewController: UIInputViewController {
         isRecording = false
         isWaiting = false
         touchedSinceInsert = false
+        trail = []
     }
 
     // MARK: - 收尾畫面
@@ -251,6 +257,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshFromState() {
         let s = SharedStore.loadState()
+        applyLateRefined()
         guard isRecording || isWaiting else {
             if settleTimer == nil { showIdle() }
             return
@@ -317,8 +324,29 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// 上一句的整理版晚到：把它和後面已經輸入的內容一起重排，游標仍在最後。
+    private func applyLateRefined() {
+        guard !trail.isEmpty else { return }
+        for late in SharedStore.lateRefined where late.count == 2 {
+            guard let index = trail.firstIndex(where: { $0.session == late[0] }) else { continue }
+            let current = [insertedRefined, insertedTranscript, insertedPartial].first { !$0.isEmpty } ?? ""
+            let after = trail[(index + 1)...].map(\.text).joined() + current
+            let old = trail[index].text + after
+            // 對不上就先不動，下次輪詢再試；使用者改過文字就永遠不換，整理版在歷史裡
+            guard cursorFollows(old) else { return }
+            deleteBackward(count: old.count)
+            textDocumentProxy.insertText(late[1] + after)
+            trail[index] = (session: "", text: late[1])
+        }
+    }
+
     private func insertTranscript(_ text: String) {
-        guard insertedTranscript.isEmpty, !text.isEmpty else { return }
+        guard !text.isEmpty, text != insertedTranscript, insertedRefined.isEmpty else { return }
+        if !insertedTranscript.isEmpty {
+            // 正式結果晚到、比剛才的完整：補上缺的字。對不上就等下次輪詢
+            guard cursorFollows(insertedTranscript) else { return }
+            deleteBackward(count: insertedTranscript.count)
+        }
         deleteBackward(count: insertedPartial.count)
         insertedPartial = ""
         textDocumentProxy.insertText(text)
@@ -346,6 +374,7 @@ final class KeyboardViewController: UIInputViewController {
         deleteBackward(count: insertedTranscript.count)
         textDocumentProxy.insertText(text)
         insertedRefined = text
+        lastTranscriptForUndo = SharedStore.loadState().transcript
         touchedSinceInsert = false
         finishDone("整理好了")
         panel.showsUndo = true

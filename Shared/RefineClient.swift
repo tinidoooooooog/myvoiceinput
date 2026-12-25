@@ -42,7 +42,8 @@ enum RefineClient {
             "stream": true,
             "temperature": 0.1,
             "enable_thinking": false,
-            "max_tokens": 1024,
+            // 整理版不會比逐字稿長多少；中文約一字一到兩個 token，留足空間
+            "max_tokens": min(max(1024, transcript.count * 2 + 512), 8192),
             "messages": [
                 ["role": "system", "content": Settings.systemPrompt.isEmpty ? systemPrompt : Settings.systemPrompt],
                 ["role": "user", "content": userContent],
@@ -65,17 +66,23 @@ enum RefineClient {
         }
 
         var full = ""
+        var finishReason: String?
         for try await line in bytes.lines {
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { break }
             guard let data = payload.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any],
+                  let choices = obj["choices"] as? [[String: Any]] else { continue }
+            if let reason = choices.first?["finish_reason"] as? String { finishReason = reason }
+            guard let delta = choices.first?["delta"] as? [String: Any],
                   let content = delta["content"] as? String else { continue }
             full += content
             onDelta(full)
+        }
+        // 沒有正常結束就是被截斷，不能拿去蓋掉完整的逐字稿
+        guard finishReason == "stop" else {
+            throw NSError(domain: "Refine", code: 3, userInfo: [NSLocalizedDescriptionKey: "整理結果不完整"])
         }
         return full.trimmingCharacters(in: .whitespacesAndNewlines)
     }

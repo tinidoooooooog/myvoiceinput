@@ -19,10 +19,16 @@ final class RecordingEngine: NSObject, ObservableObject {
     @Published private(set) var autoCopied = false
 
     private let engine = AVAudioEngine()
-    private var converter: AVAudioConverter?
     private var asr: QwenASRClient?
+    /// 音訊執行緒與主執行緒共用的資料，只在 audioQueue 上存取。
+    private let audioQueue = DispatchQueue(label: "voiceinput.audio")
+    private var sink: QwenASRClient?   // 非 nil 才收音；待命時丟棄
     private var pcmBuffer = Data()
     private var retainedPCM = Data()   // 完整錄音保留，串流失敗時重送
+
+    private var tapFormat: AVAudioFormat?
+    private var lastPartialAt: TimeInterval = 0
+    private var refineTask: Task<Void, Never>?
     private var heartbeatTimer: Timer?
     private var observers: [AnyObject] = []
     private var sessionID = ""
@@ -40,6 +46,23 @@ final class RecordingEngine: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(interrupted(_:)),
             name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(configurationChanged),
+            name: .AVAudioEngineConfigurationChange, object: engine)
+    }
+
+    /// 接上或拔掉耳機時系統會停掉引擎，取樣率也可能變。重裝收音並接著錄，不讓鍵盤以為還能用。
+    @objc private func configurationChanged() {
+        DispatchQueue.main.async {
+            guard self.standbyOn else { return }
+            if self.engine.isRunning, self.engine.inputNode.outputFormat(forBus: 0) == self.tapFormat { return }
+            self.engine.inputNode.removeTap(onBus: 0)
+            self.engine.stop()
+            self.standbyOn = false
+            self.startEngine()
+            guard !self.standbyOn else { return }
+            self.stopEngine()
+        }
     }
 
     // MARK: - 麥克風權限
@@ -110,17 +133,18 @@ final class RecordingEngine: NSObject, ObservableObject {
 
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
-        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                                sampleRate: 16000, channels: 1,
                                                interleaved: true),
               let conv = AVAudioConverter(from: inputFormat, to: targetFormat) else {
             publishError("音訊格式轉換器建立失敗")
             return
         }
-        converter = conv
+        tapFormat = inputFormat
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer)
+            self?.handleBuffer(buffer, converter: conv)
         }
         engine.prepare()
         do {
@@ -183,8 +207,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     }
 
     // MARK: - 音訊處理：轉 16kHz mono PCM16，約 100ms 一包送 ASR
-    private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard isRecording, let converter else { return }  // 待命時丟棄
+    private func handleBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
         let ratio = 16000.0 / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
         guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat,
@@ -200,17 +223,23 @@ final class RecordingEngine: NSObject, ObservableObject {
         guard convError == nil, out.frameLength > 0,
               let channel = out.int16ChannelData else { return }
         let bytes = Data(bytes: channel[0], count: Int(out.frameLength) * 2)
-        pcmBuffer.append(bytes)
-        retainedPCM.append(bytes)
         let loudness = Self.level(of: channel[0], count: Int(out.frameLength))
-        DispatchQueue.main.async {
-            if self.isRecording { self.updateLevel(loudness) }
-        }
-        // 3200 bytes = 100ms @16kHz PCM16 mono
-        while pcmBuffer.count >= 3200 {
-            let chunk = pcmBuffer.prefix(3200)
-            asr?.sendAudio(Data(chunk))
-            pcmBuffer.removeFirst(3200)
+        ingest(bytes, loudness: loudness)
+    }
+
+    func ingest(_ bytes: Data, loudness: Float) {
+        audioQueue.async {
+            guard let sink = self.sink else { return }  // 待命時丟棄
+            self.pcmBuffer.append(bytes)
+            self.retainedPCM.append(bytes)
+            // 3200 bytes = 100ms @16kHz PCM16 mono
+            while self.pcmBuffer.count >= 3200 {
+                sink.sendAudio(Data(self.pcmBuffer.prefix(3200)))
+                self.pcmBuffer.removeFirst(3200)
+            }
+            DispatchQueue.main.async {
+                if self.isRecording { self.updateLevel(loudness) }
+            }
         }
     }
 
@@ -223,46 +252,59 @@ final class RecordingEngine: NSObject, ObservableObject {
         }
         if !standbyOn { startEngine() }
         guard standbyOn else { return }
+        startSession()
+    }
 
+    func startSession() {
         sessionID = UUID().uuidString
+        lastPartialAt = 0
         retrying = false
         autoCopied = false
-        pcmBuffer.removeAll()
-        retainedPCM.removeAll()
+        refineTask = nil   // 上一句還在整理就讓它跑完，不取消
         var s = DictationState()
         s.phase = .recording
         s.sessionID = sessionID
         publish(s)
 
         let client = QwenASRClient()
-        client.onPartial = { [weak self] text in
+        client.onPartial = { [weak self, weak client] text in
             DispatchQueue.main.async {
-                guard let self, self.isRecording else { return }
+                // 按結束之後還會收到最後幾個字，收尾期間也要繼續收
+                guard let self, self.asr === client,
+                      self.state.phase == .recording || self.state.phase == .finalizing else { return }
+                self.lastPartialAt = Date().timeIntervalSince1970
                 var st = self.state
                 st.partialText = text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
                 self.publish(st)
             }
         }
-        client.onFinal = { [weak self] transcript in
-            DispatchQueue.main.async { self?.handleTranscript(transcript) }
-        }
-        client.onError = { [weak self] msg in
+        client.onFinal = { [weak self, weak client] transcript in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.asr === client else { return }
+                self.handleFinal(transcript)
+            }
+        }
+        client.onError = { [weak self, weak client] msg in
+            DispatchQueue.main.async {
+                // 已經拿到逐字稿之後才斷線，不影響結果
+                guard let self, self.asr === client, !self.retrying,
+                      self.state.phase == .recording || self.state.phase == .finalizing else { return }
+                let pcm = self.audioQueue.sync { () -> Data in
+                    self.sink = nil
+                    return self.retainedPCM
+                }
                 // 串流失敗：用保留的完整錄音重送一次，不讓文字消失
-                if !self.retainedPCM.isEmpty, self.state.phase == .recording || self.state.phase == .finalizing {
+                if !pcm.isEmpty {
                     self.isRecording = false
                     var st = self.state; st.phase = .finalizing
                     if st.stopAt == 0 { st.stopAt = Date().timeIntervalSince1970 }
                     self.publish(st)
                     self.updateLevel(0)
                     self.retrying = true
-                    let pcm = self.retainedPCM
+                    let sid = self.sessionID
                     QwenASRClient.transcribeOnce(pcm: pcm) { [weak self] text in
-                        DispatchQueue.main.async {
-                            if let text, !text.isEmpty { self?.handleTranscript(text) }
-                            else { self?.publishError(msg) }
-                        }
+                        guard let self, self.sessionID == sid else { return }
+                        if let text, !text.isEmpty { self.handleTranscript(text) } else { self.publishError(msg) }
                     }
                 } else {
                     self.isRecording = false
@@ -272,6 +314,11 @@ final class RecordingEngine: NSObject, ObservableObject {
         }
         asr = client
         isRecording = true
+        audioQueue.sync {
+            pcmBuffer.removeAll()
+            retainedPCM.removeAll()
+            sink = client
+        }
         client.start()
     }
 
@@ -279,9 +326,10 @@ final class RecordingEngine: NSObject, ObservableObject {
         guard isRecording else { return }
         isRecording = false
         updateLevel(0)
-        if !pcmBuffer.isEmpty {
-            asr?.sendAudio(pcmBuffer)
+        audioQueue.sync {
+            if !pcmBuffer.isEmpty { sink?.sendAudio(pcmBuffer) }
             pcmBuffer.removeAll()
+            sink = nil
         }
         var s = state
         s.phase = .finalizing
@@ -290,84 +338,109 @@ final class RecordingEngine: NSObject, ObservableObject {
         // 靜音尾巴 300ms 幫伺服器判定句子結束，final 回得更快
         asr?.sendAudio(Data(count: 9600))
         asr?.finish()
-        // 速度優先：ASR final 常慢 2 秒以上，600ms 沒回就用 partial 當逐字稿先走整理
-        let sid = sessionID
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self, self.sessionID == sid, self.state.phase == .finalizing,
-                  !self.state.partialText.isEmpty else { return }
-            self.handleTranscript(self.state.partialText)
+        settle(sessionID)
+    }
+
+    /// 等最後幾個字：正式結果一到就用；太慢時，等即時文字停止變動再往下走。
+    private func settle(_ sid: String) {
+        guard sessionID == sid, !retrying, state.phase == .finalizing else { return }
+        let now = Date().timeIntervalSince1970
+        let quiet = now - max(state.stopAt, lastPartialAt)
+        // 有整理的話，先送去整理，正式結果晚到再更正；不整理就沒有更正的機會，多等一下
+        let enough = Settings.refineEnabled ? 0.8 : 3
+        if now - state.stopAt > 4 || (!state.partialText.isEmpty && quiet >= enough) {
+            handleTranscript(state.partialText)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.settle(sid) }
         }
-        // 一個字都還沒收到就多等一下，短句才不會被當成沒說話
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            guard let self, self.sessionID == sid, !self.retrying,
-                  self.state.phase == .finalizing else { return }
-            self.handleTranscript(self.state.partialText)
+    }
+
+    /// 逐字稿預設繁體：簡轉繁（不改用語，用語交給整理模型）
+    private static func normalized(_ text: String) -> String {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? raw
+    }
+
+    private func handleFinal(_ transcript: String) {
+        let text = Self.normalized(transcript)
+        if state.phase == .refining, !text.isEmpty, text != state.transcript {
+            // 剛才先用即時文字去整理，正式結果比較完整，改用它重新整理
+            var s = state
+            s.transcript = text
+            publish(s)
+            refine(text)
+        } else {
+            handleTranscript(text.isEmpty ? state.partialText : text)
         }
     }
 
     private func handleTranscript(_ transcript: String) {
         guard state.phase == .finalizing || state.phase == .recording else { return }
-        let raw = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 逐字稿預設繁體：簡轉繁（不改用語，用語交給整理模型）
-        let trimmed = raw.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? raw
-        guard !trimmed.isEmpty else {
+        let text = Self.normalized(transcript)
+        guard !text.isEmpty else {
             asr = nil
             publishError("沒聽到內容，再說一次")
             return
         }
         var s = state
-        s.transcript = trimmed
+        s.transcript = text
         s.transcriptAt = Date().timeIntervalSince1970
         s.phase = .transcript
         publish(s)
-
-        let clipboardMode = Shared.defaults.bool(forKey: Shared.Key.clipboardMode)
-        if clipboardMode { UIPasteboard.general.string = trimmed }
+        if Shared.defaults.bool(forKey: Shared.Key.clipboardMode) { UIPasteboard.general.string = text }
 
         guard Settings.refineEnabled else {
-            finishSession(refined: trimmed, clipboardMode: clipboardMode)
+            finishSession(transcript: text, refined: text)
             return
         }
         s.phase = .refining
         publish(s)
+        refine(text)
+    }
+
+    private func refine(_ transcript: String) {
         let sid = sessionID
-        Task { @MainActor in
+        refineTask?.cancel()
+        refineTask = Task { @MainActor in
+            var refined = ""
+            var failure = ""
             do {
-                let refined = try await RefineClient.refine(
-                    transcript: trimmed,
+                refined = try await RefineClient.refine(
+                    transcript: transcript,
                     contextBefore: SharedStore.contextBefore,
                     contextAfter: SharedStore.contextAfter,
                     vocabulary: SharedStore.vocabulary
                 ) { _ in }
-                guard self.sessionID == sid else { return }
-                guard !refined.isEmpty else {
-                    throw NSError(domain: "Refine", code: 2,
-                                  userInfo: [NSLocalizedDescriptionKey: "整理結果是空的"])
-                }
-                var st = self.state
-                st.refinedText = refined
-                st.refinedAt = Date().timeIntervalSince1970
-                st.phase = .refined
-                self.publish(st)
-                if clipboardMode { UIPasteboard.general.string = refined }
-                self.finishSession(refined: refined, clipboardMode: clipboardMode, keepPhase: true)
+                if refined.isEmpty { failure = "整理結果是空的" }
             } catch {
-                guard self.sessionID == sid else { return }
-                // 整理失敗不擋輸入：逐字稿已經插入了
-                var st = self.state
-                st.errorMessage = "整理失敗（已保留逐字稿）：\(error.localizedDescription)"
-                st.phase = .transcript
-                self.publish(st)
-                self.finishSession(refined: trimmed, clipboardMode: clipboardMode, keepPhase: true)
+                failure = error.localizedDescription
             }
+            guard !Task.isCancelled else { return }
+            guard self.sessionID == sid else {
+                // 下一句已經開始錄：這句照樣進歷史，並通知鍵盤補換
+                SharedStore.appendHistory(transcript: transcript, refined: failure.isEmpty ? refined : transcript)
+                if failure.isEmpty { SharedStore.addLateRefined(sessionID: sid, text: refined) }
+                return
+            }
+            var s = self.state
+            if failure.isEmpty {
+                s.refinedText = refined
+                s.refinedAt = Date().timeIntervalSince1970
+                s.phase = .refined
+            } else {
+                // 整理失敗不擋輸入：逐字稿已經插入了
+                s.errorMessage = "整理失敗（已保留逐字稿）：\(failure)"
+                s.phase = .transcript
+            }
+            self.publish(s)
+            self.finishSession(transcript: transcript, refined: failure.isEmpty ? refined : transcript)
         }
     }
 
-    private func finishSession(refined: String, clipboardMode: Bool, keepPhase: Bool = false) {
-        if !state.transcript.isEmpty {
-            SharedStore.appendHistory(transcript: state.transcript, refined: refined)
-        }
-        if clipboardMode {
+    private func finishSession(transcript: String, refined: String) {
+        SharedStore.appendHistory(transcript: transcript, refined: refined)
+        if Shared.defaults.bool(forKey: Shared.Key.clipboardMode) {
+            UIPasteboard.general.string = refined
             autoCopied = true
             Shared.defaults.set(false, forKey: Shared.Key.clipboardMode)
         }
