@@ -92,8 +92,11 @@ final class HarnessController: UIViewController {
         await wait(0.3)
         check("出錯後點一次就能重錄", orb?.mode == .recording)
         tapMic()
+        await wait(0.3)
+        let waited = orb?.mode == .processing
+        for _ in 0..<6 { SharedStore.beat(); await wait(1) }
+        check("主 App 沒回應時不會卡住", waited && orb?.mode == .idle && field.text == before)
 
-        await wait(0.5)
         await keyboardFollowUps()
         await engineTests()
 
@@ -184,7 +187,7 @@ final class HarnessController: UIViewController {
         engine.startSession()
         // 從別的執行緒餵聲音，和真的錄音一樣
         await Task.detached {
-            for _ in 0..<100 { await RecordingEngine.shared.ingest(Data(count: 1600), loudness: 0.5) }
+            for _ in 0..<100 { RecordingEngine.shared.ingest(Data(count: 1600), loudness: 0.5) }
         }.value
         await wait(0.6)
         engine.endDictation()

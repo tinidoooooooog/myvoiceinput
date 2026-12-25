@@ -14,6 +14,7 @@ final class KeyboardViewController: UIInputViewController {
     private var activeSessionID = ""
     private var previousSessionID = ""
     private var startedAt: TimeInterval = 0
+    private var stoppedAt: TimeInterval = 0
     private var lastHeardAt: TimeInterval = 0
     private var insertedTranscript = ""
     private var insertedPartial = ""
@@ -144,6 +145,7 @@ final class KeyboardViewController: UIInputViewController {
         guard isRecording else { return }
         isRecording = false
         isWaiting = true
+        stoppedAt = Date().timeIntervalSince1970
         DarwinNotify.post(Shared.Notify.stopDictation)
         tapHaptic.impactOccurred(intensity: 0.7)
         panel.render(.processing("聽寫中"))
@@ -276,8 +278,18 @@ final class KeyboardViewController: UIInputViewController {
             finishProblem("待命中斷了，請重新開啟")
             return
         }
+        let now = Date().timeIntervalSince1970
+        // 主 App 還活著卻沒接到、或收尾卡住時的保險；主 App 自己最慢約 30 秒就會回報失敗
+        let unanswered = activeSessionID.isEmpty && now - startedAt > 5
+        let stuck = isWaiting && now - max(stoppedAt, s.updatedAt) > 60
+        if unanswered || stuck {
+            let kept = !insertedTranscript.isEmpty
+            if isRecording { DarwinNotify.post(Shared.Notify.stopDictation) }
+            resetSession()
+            finishProblem(kept ? "沒整理成功，先留逐字稿" : "沒有回應，再說一次")
+            return
+        }
         if isRecording {
-            let now = Date().timeIntervalSince1970
             panel.render(.recording(seconds: Int(now - startedAt), quiet: now - lastHeardAt > 3))
         }
         guard !activeSessionID.isEmpty, s.sessionID == activeSessionID else { return }
