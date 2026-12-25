@@ -46,8 +46,15 @@ xcrun simctl ui "$UDID" content_size large
 
 # 真正載入鍵盤擴充：把它設成唯一的鍵盤再開輸入框
 xcrun simctl spawn "$UDID" defaults write .GlobalPreferences AppleKeyboards -array "$BUNDLE.keyboard" "en_US@sw=QWERTY;hw=Automatic"
+KB=com.apple.keyboard.preferences
+xcrun simctl spawn "$UDID" defaults write $KB DidShowContinuousPathIntroduction -bool true
+xcrun simctl spawn "$UDID" defaults write $KB KeyboardLastUsed "$BUNDLE.keyboard"
+xcrun simctl spawn "$UDID" defaults write $KB KeyboardLastChosen "$BUNDLE.keyboard"
+xcrun simctl spawn "$UDID" defaults write $KB KeyboardsCurrentAndNext -array "$BUNDLE.keyboard" "en_US@sw=QWERTY;hw=Automatic"
 xcrun simctl shutdown "$UDID"; xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b
 shot kb-real real-extension 10
+# 設定不一定有效，實際有沒有載入以行程為準
+if xcrun simctl spawn "$UDID" launchctl list | grep -q "$BUNDLE.keyboard"; then echo "鍵盤擴充已載入"; else echo "::warning::鍵盤擴充沒有載入，real-extension.png 不能當證據"; fi
 if ls ~/Library/Logs/DiagnosticReports/VoiceInput* >/dev/null 2>&1; then
   cp ~/Library/Logs/DiagnosticReports/VoiceInput* captures/
   echo "::error::App 或鍵盤在模擬器當掉了"; exit 1

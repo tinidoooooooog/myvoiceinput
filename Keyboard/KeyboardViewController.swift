@@ -57,6 +57,9 @@ final class KeyboardViewController: UIInputViewController {
             return CGFloat(level)
         }
         panel.globeKey.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        registerForTraitChanges([UITraitVerticalSizeClass.self]) { (controller: KeyboardViewController, _) in
+            controller.updateHeight()
+        }
         observers.append(DarwinNotify.observe(Shared.Notify.stateChanged) { [weak self] in
             DispatchQueue.main.async { self?.refreshFromState() }
         })
@@ -82,11 +85,6 @@ final class KeyboardViewController: UIInputViewController {
         pollTimer?.invalidate()
         cancelSettle()
         if isRecording { stopRecording() }
-    }
-
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        updateHeight()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {

@@ -204,19 +204,21 @@ struct SpeakView: View {
     }
 
     private var dock: some View {
-        ZStack(alignment: .bottom) {
+        VStack(spacing: 0) {
             MicOrb(mode: orbMode, level: { CGFloat(engine.level) }) {
                 if engine.isRecording { engine.endDictation() } else { engine.beginDictation() }
             }
-            .frame(height: 176)
+            .frame(height: 164)
             Text(dockHint)
                 .font(.subheadline)
                 .contentTransition(.opacity)
                 .animation(.easeOut(duration: 0.2), value: dockHint)
-                .padding(.bottom, engine.isRecording ? 0 : 26)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                // 膠囊比圓矮，待命時提示字往上貼近
+                .offset(y: engine.isRecording ? 8 : -38)
                 .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.8), value: engine.isRecording)
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, 24)
         .frame(maxWidth: .infinity)
         .background {
             LinearGradient(colors: [Color(uiColor: .systemBackground).opacity(0), Color(uiColor: .systemBackground)],

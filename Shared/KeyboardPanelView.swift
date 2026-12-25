@@ -204,7 +204,6 @@ final class KeyboardPanelView: UIView {
             self.standbyButton.alpha = new == .needsStandby ? 1 : 0
             self.steps.alpha = new == .needsFullAccess ? 1 : 0
             self.hint.alpha = hintText.isEmpty ? 0 : 1
-            self.recordingHint.alpha = recording ? 1 : 0
             self.brand.alpha = recording ? 0 : 1
             for view in self.controls {
                 view.alpha = recording ? 0 : 1
@@ -220,6 +219,11 @@ final class KeyboardPanelView: UIView {
                            options: [.beginFromCurrentState, .allowUserInteraction], animations: changes)
         } else {
             changes()
+        }
+        // 和「換行」同一個位置，錯開進出才不會疊字
+        UIView.animate(withDuration: animated ? 0.12 : 0, delay: animated && recording ? 0.16 : 0,
+                       options: .beginFromCurrentState) {
+            self.recordingHint.alpha = recording ? 1 : 0
         }
         if !hintText.isEmpty, animated { UIAccessibility.post(notification: .announcement, argument: hintText) }
     }

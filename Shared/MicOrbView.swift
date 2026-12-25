@@ -55,6 +55,7 @@ final class MicOrbView: UIControl {
     private var check = Spring(0)
     private var inner = Spring(0)
     private var outer = Spring(0)
+    private var halo = Spring(0)
     private var barHeights = [CGFloat](repeating: 0, count: barCount)
 
     /// 最新音量在最前面；波形從中間往兩側傳出去。
@@ -69,7 +70,7 @@ final class MicOrbView: UIControl {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        for halo in [outerHalo, innerHalo, bodyLayer, sealLayer, iconLayer] { layer.addSublayer(halo) }
+        for shape in [outerHalo, innerHalo, bodyLayer, sealLayer, iconLayer] { layer.addSublayer(shape) }
         for _ in 0..<Self.barCount {
             let bar = CALayer()
             bar.cornerRadius = 2
@@ -141,6 +142,7 @@ final class MicOrbView: UIControl {
         barsIn.target = (mode == .recording || mode == .processing) ? 1 : 0
         seal.target = mode == .done ? 1 : 0
         check.target = mode == .done ? 1 : 0
+        halo.target = mode == .recording ? 1 : 0
         inner.target = 0
         outer.target = 0
         press.target = isHighlighted ? 0.94 : 1
@@ -148,7 +150,7 @@ final class MicOrbView: UIControl {
 
     private func snapShape() {
         width.snap(); height.snap(); press.snap(); icon.snap()
-        barsIn.snap(); seal.snap(); check.snap(); inner.snap(); outer.snap()
+        barsIn.snap(); seal.snap(); check.snap(); inner.snap(); outer.snap(); halo.snap()
     }
 
     override var isHighlighted: Bool {
@@ -216,7 +218,8 @@ final class MicOrbView: UIControl {
             width.step(step, response: 0.38, damping: 0.74)
             height.step(step, response: 0.38, damping: 0.74)
             press.step(step, response: 0.30, damping: 0.62)
-            icon.step(step, response: 0.22, damping: 1)
+            icon.step(step, response: 0.15, damping: 1)
+            halo.step(step, response: 0.36, damping: 1)
             barsIn.step(step, response: 0.34, damping: 0.9)
             seal.step(step, response: 0.20, damping: 1)
             check.step(step, response: 0.42, damping: 1)
@@ -227,7 +230,7 @@ final class MicOrbView: UIControl {
         updateBars(now, dt: CGFloat(dt))
         draw(at: now)
 
-        let still = [width, height, press, icon, barsIn, seal, check, inner, outer].allSatisfy(\.settled)
+        let still = [width, height, press, icon, barsIn, seal, check, inner, outer, halo].allSatisfy(\.settled)
         if still, mode != .recording, mode != .processing {
             snapShape()
             draw(at: now)
@@ -288,11 +291,11 @@ final class MicOrbView: UIControl {
         }
         place(bodyLayer, w, h)
         place(sealLayer, w, h)
-        let halo = mode == .recording ? barsIn.x : 0
+        let haloAmount = max(0, min(halo.x, 1))
         place(innerHalo, w + 14 + 14 * inner.x, h + 14 + 14 * inner.x)
         place(outerHalo, w + 20 + 40 * outer.x, h + 20 + 40 * outer.x)
-        innerHalo.opacity = Float(max(0, min(0.14 * halo, 0.14)))
-        outerHalo.opacity = Float(max(0, min(0.07 * halo, 0.07)))
+        innerHalo.opacity = Float(0.14 * haloAmount)
+        outerHalo.opacity = Float(0.07 * haloAmount)
 
         let sealAmount = Float(max(0, min(seal.x, 1)))
         sealLayer.opacity = sealAmount
