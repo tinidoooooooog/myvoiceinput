@@ -17,7 +17,7 @@ final class KeyboardViewController: UIInputViewController {
     private let returnButton = UIButton(type: .system)
     private let openAppButton = UIButton(type: .system)
     private var waveBars: [UIView] = []
-    private // waveRow 為屬性，待命隱藏
+    private let waveRow = UIStackView()
     private var waveTimer: Timer?
     private let pulseLayer = CAShapeLayer()
 
