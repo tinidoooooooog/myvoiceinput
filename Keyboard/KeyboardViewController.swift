@@ -18,6 +18,7 @@ final class KeyboardViewController: UIInputViewController {
     private let openAppButton = UIButton(type: .system)
     private var waveBars: [UIView] = []
     private var waveTimer: Timer?
+    private let pulseLayer = CAShapeLayer()
 
     private var observers: [AnyObject] = []
     private var pollTimer: Timer?
@@ -58,13 +59,11 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - UI
     private func buildUI() {
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
+            : UIColor(red: 0.96, green: 0.96, blue: 0.98, alpha: 1) }
 
         // 頂列
-        nextKeyboardButton.setTitle("🌐", for: .normal)
-        nextKeyboardButton.titleLabel?.font = .systemFont(ofSize: 20)
-        nextKeyboardButton.addTarget(self, action: #selector(handleInputModeList(from:with:)),
-                                     for: .allTouchEvents)
 
         undoButton.setTitle("↩︎ 逐字稿", for: .normal)
         undoButton.titleLabel?.font = .systemFont(ofSize: 14)
@@ -80,7 +79,7 @@ final class KeyboardViewController: UIInputViewController {
         deleteButton.titleLabel?.font = .systemFont(ofSize: 20)
         deleteButton.addTarget(self, action: #selector(deleteTapped), for: .touchUpInside)
 
-        let topRow = UIStackView(arrangedSubviews: [nextKeyboardButton, undoButton, statusLabel, deleteButton])
+        let topRow = UIStackView(arrangedSubviews: [undoButton, statusLabel, deleteButton])
         topRow.axis = .horizontal
         topRow.spacing = 8
         topRow.alignment = .center
@@ -107,26 +106,29 @@ final class KeyboardViewController: UIInputViewController {
         waveRow.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
         // 大圓麥克風鍵
-        micButton.setTitle("🎤", for: .normal)
-        micButton.titleLabel?.font = .systemFont(ofSize: 34)
-        micButton.backgroundColor = .systemBlue
+        micButton.setImage(Self.micIcon(), for: .normal)
+        micButton.tintColor = .white
+        micButton.backgroundColor = UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+        micButton.tintColor = UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
+        micButton.layer.shadowColor = UIColor.black.cgColor
+        micButton.layer.shadowOpacity = 0.22
+        micButton.layer.shadowRadius = 14
+        micButton.layer.shadowOffset = CGSize(width: 0, height: 6)
         micButton.layer.cornerRadius = 36
         micButton.widthAnchor.constraint(equalToConstant: 72).isActive = true
         micButton.heightAnchor.constraint(equalToConstant: 72).isActive = true
-        micButton.addTarget(self, action: #selector(micDown), for: .touchDown)
-        micButton.addTarget(self, action: #selector(micUp),
-                            for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        micButton.addTarget(self, action: #selector(micTapped), for: .touchUpInside)
 
         spaceButton.setTitle("空白", for: .normal)
         spaceButton.titleLabel?.font = .systemFont(ofSize: 15)
         spaceButton.backgroundColor = .secondarySystemBackground
-        spaceButton.layer.cornerRadius = 8
+        spaceButton.layer.cornerRadius = 12
         spaceButton.addTarget(self, action: #selector(spaceTapped), for: .touchUpInside)
 
         returnButton.setTitle("↵", for: .normal)
         returnButton.titleLabel?.font = .systemFont(ofSize: 20)
         returnButton.backgroundColor = .secondarySystemBackground
-        returnButton.layer.cornerRadius = 8
+        returnButton.layer.cornerRadius = 12
         returnButton.addTarget(self, action: #selector(returnTapped), for: .touchUpInside)
 
         let bottomRow = UIStackView(arrangedSubviews: [spaceButton, micButton, returnButton])
@@ -135,6 +137,8 @@ final class KeyboardViewController: UIInputViewController {
         bottomRow.alignment = .center
         bottomRow.distribution = .fill
         spaceButton.widthAnchor.constraint(equalTo: returnButton.widthAnchor).isActive = true
+        spaceButton.heightAnchor.constraint(equalToConstant: 52).isActive = true
+        returnButton.heightAnchor.constraint(equalToConstant: 52).isActive = true
 
         openAppButton.setTitle("開啟主 App 啟動待命模式", for: .normal)
         openAppButton.isHidden = true
@@ -151,6 +155,12 @@ final class KeyboardViewController: UIInputViewController {
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8),
         ])
+        // 麥克風脈衝光圈（錄音時擴散）
+        pulseLayer.path = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: 72, height: 72)).cgPath
+        pulseLayer.fillColor = UIColor.systemRed.withAlphaComponent(0.35).cgColor
+        pulseLayer.opacity = 0
+        micButton.layer.insertSublayer(pulseLayer, at: 0)
+
         let height = NSLayoutConstraint(item: view!, attribute: .height,
                                         relatedBy: .equal, toItem: nil,
                                         attribute: .notAnAttribute, multiplier: 1, constant: 240)
@@ -168,7 +178,7 @@ final class KeyboardViewController: UIInputViewController {
                 bar.constraints.first?.constant = h
                 bar.backgroundColor = .systemRed.withAlphaComponent(0.75)
             }
-            UIView.animate(withDuration: 0.12) { self.view.layoutIfNeeded() }
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseInOut]) { self.view.layoutIfNeeded() }
         }
     }
 
@@ -181,8 +191,31 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    private func startPulse() {
+        pulseLayer.removeAllAnimations()
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 1.0; scale.toValue = 1.55
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.5; fade.toValue = 0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = 1.4
+        group.repeatCount = .infinity
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        pulseLayer.add(group, forKey: "pulse")
+    }
+
+    private func stopPulse() {
+        pulseLayer.removeAllAnimations()
+        pulseLayer.opacity = 0
+    }
+
     // MARK: - 按鍵動作
-    @objc private func micDown() {
+    @objc private func micTapped() {
+        if isHolding { micUp() } else { micDown() }
+    }
+
+    private func micDown() {
         guard SharedStore.engineAlive else {
             statusLabel.text = "主 App 待命模式未啟動（或已被系統回收）"
             openAppButton.isHidden = false
@@ -200,19 +233,29 @@ final class KeyboardViewController: UIInputViewController {
             hostAppID: nil)
         activeSessionID = ""
         DarwinNotify.post(Shared.Notify.startDictation)
-        statusLabel.text = "錄音中…放開結束"
-        micButton.backgroundColor = .systemRed
-        micButton.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
+        statusLabel.text = "錄音中…再點一次結束"
+        micButton.backgroundColor = UIColor(red: 0.92, green: 0.26, blue: 0.28, alpha: 1)
+        micButton.tintColor = .white
+        UIView.animate(withDuration: 0.35, delay: 0,
+                       usingSpringWithDamping: 0.55, initialSpringVelocity: 0.8) {
+            self.micButton.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
+        }
+        startPulse()
         startWave()
     }
 
-    @objc private func micUp() {
+    private func micUp() {
         guard isHolding else { return }
         isHolding = false
         DarwinNotify.post(Shared.Notify.stopDictation)
         statusLabel.text = "辨識收尾中…"
-        micButton.backgroundColor = .systemBlue
-        micButton.transform = .identity
+        micButton.backgroundColor = UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+        micButton.tintColor = UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
+        UIView.animate(withDuration: 0.35, delay: 0,
+                       usingSpringWithDamping: 0.6, initialSpringVelocity: 0.6) {
+            self.micButton.transform = .identity
+        }
+        stopPulse()
         stopWave()
     }
 
@@ -248,7 +291,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshIdleStatus() {
         if SharedStore.engineAlive {
-            statusLabel.text = "待命就緒，按住麥克風說話"
+            statusLabel.text = "待命就緒，點麥克風開始說話"
             openAppButton.isHidden = true
         } else {
             statusLabel.text = "主 App 待命模式未啟動"
@@ -269,7 +312,11 @@ final class KeyboardViewController: UIInputViewController {
 
         switch s.phase {
         case .recording:
-            partialLabel.text = s.partialText
+            if partialLabel.text != s.partialText {
+                partialLabel.text = s.partialText
+                partialLabel.alpha = 0.55
+                UIView.animate(withDuration: 0.25) { self.partialLabel.alpha = 1 }
+            }
         case .finalizing:
             partialLabel.text = s.partialText
             statusLabel.text = "辨識收尾中…"
@@ -297,11 +344,46 @@ final class KeyboardViewController: UIInputViewController {
             let salvage = !s.refinedText.isEmpty ? s.refinedText : s.transcript
             if !salvage.isEmpty { UIPasteboard.general.string = salvage }
             statusLabel.text = salvage.isEmpty ? s.errorMessage : "已複製到剪貼簿，長按貼上"
-            micButton.backgroundColor = .systemBlue
+            micButton.backgroundColor = UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+        micButton.tintColor = UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
             micButton.transform = .identity
             stopWave()
         case .idle:
             refreshIdleStatus()
         }
+    }
+}
+
+
+extension KeyboardViewController {
+    /// 自繪麥克風圖示（不用系統預設圖示）：膠囊麥頭＋U 型支架＋底座
+    static func micIcon() -> UIImage {
+        let size = CGSize(width: 34, height: 34)
+        return UIGraphicsImageRenderer(size: size).image { ctx in
+            let c = ctx.cgContext
+            c.setFillColor(UIColor.white.cgColor)
+            c.setStrokeColor(UIColor.white.cgColor)
+            // 麥頭膠囊
+            let head = UIBezierPath(roundedRect: CGRect(x: 12.5, y: 2, width: 9, height: 16),
+                                    cornerRadius: 4.5)
+            head.fill()
+            // 麥頭橫紋
+            c.setStrokeColor(UIColor.black.withAlphaComponent(0.25).cgColor)
+            c.setLineWidth(1.2)
+            for y in [7.0, 10.5, 14.0] {
+                c.move(to: CGPoint(x: 14, y: y)); c.addLine(to: CGPoint(x: 20, y: y)); c.strokePath()
+            }
+            // U 型支架
+            c.setStrokeColor(UIColor.white.cgColor)
+            c.setLineWidth(2.6)
+            c.setLineCap(.round)
+            let arc = UIBezierPath(arcCenter: CGPoint(x: 17, y: 15), radius: 9,
+                                   startAngle: 0, endAngle: .pi, clockwise: true)
+            arc.stroke()
+            // 支柱與底座
+            c.move(to: CGPoint(x: 17, y: 24)); c.addLine(to: CGPoint(x: 17, y: 29)); c.strokePath()
+            c.setLineWidth(3)
+            c.move(to: CGPoint(x: 11, y: 31)); c.addLine(to: CGPoint(x: 23, y: 31)); c.strokePath()
+        }.withRenderingMode(.alwaysTemplate)
     }
 }

@@ -137,7 +137,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.isRecording else { return }
                 var st = self.state
-                st.partialText = text
+                st.partialText = text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
                 self.publish(st)
             }
         }
@@ -195,7 +195,9 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     private func handleTranscript(_ transcript: String) {
         guard state.phase == .finalizing || state.phase == .recording else { return }
-        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 逐字稿預設繁體：簡轉繁（不改用語，用語交給整理模型）
+        let trimmed = raw.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? raw
         var s = state
         s.transcript = trimmed
         s.transcriptAt = Date().timeIntervalSince1970
