@@ -42,7 +42,7 @@ for _ in $(seq 300); do [ -f "$RESULTS" ] && break; sleep 1; done
 cp "$RESULTS" captures/keyboard-results.txt || { echo "::error::鍵盤測試沒有跑完"; exit 1; }
 cat captures/keyboard-results.txt
 # 模擬器能不能真的開降噪只當參考，不影響結果
-sleep 8; cp "${RESULTS%results.txt}microphone.txt" captures/ 2>/dev/null && cat captures/microphone.txt || echo "microphone: 沒有結果"
+sleep 25; cp "${RESULTS%results.txt}microphone.txt" captures/ 2>/dev/null && cat captures/microphone.txt || echo "microphone: 沒有結果"
 grep -q "RESULT PASS" captures/keyboard-results.txt
 
 open_screen app-first 8   # 第一次啟動較慢，先暖機

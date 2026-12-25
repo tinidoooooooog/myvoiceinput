@@ -30,7 +30,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var pcmBuffer = Data()
     private var retainedPCM = Data()   // 完整錄音保留，串流失敗時重送
 
-    private var tapFormat: AVAudioFormat?
+    private(set) var tapFormat: AVAudioFormat?
     private var lastPartialAt: TimeInterval = 0
     private var refineTask: Task<Void, Never>?
     private var heartbeatTimer: Timer?

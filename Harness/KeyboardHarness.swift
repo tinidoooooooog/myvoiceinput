@@ -125,8 +125,14 @@ final class HarnessController: UIViewController {
         for wanted in [false, true] {
             Settings.noiseReduction = wanted
             engine.setStandby(true)
-            await wait(1.5)
-            lines.append("降噪設定 \(wanted)：待命 \(engine.standbyOn)，降噪開啟 \(engine.noiseReductionOn)，退回 \(engine.noiseReductionFailed)，\(engine.state.errorMessage)")
+            await wait(1)
+            // 真的收音 2 秒送到本機假伺服器，看開了降噪後聲音有沒有進來
+            use(asr: "count", llm: nil)
+            engine.startSession()
+            await wait(2)
+            engine.endDictation()
+            await until { $0.phase == .transcript || $0.phase == .error }
+            lines.append("\(engine.tapFormat?.channelCount ?? 0) 聲道 \(engine.tapFormat?.sampleRate ?? 0) Hz，\(engine.state.transcript) 位元組；" + "降噪設定 \(wanted)：待命 \(engine.standbyOn)，降噪開啟 \(engine.noiseReductionOn)，退回 \(engine.noiseReductionFailed)，\(engine.state.errorMessage)")
             engine.setStandby(false)
         }
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
@@ -259,7 +265,8 @@ final class HarnessController: UIViewController {
               let audio = RecordingEngine.convert(first, with: converter) else { return note("五聲道只取人聲那一軌", false) }
         let samples = audio.bytes.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         let middle = Int(samples[samples.count / 2])
-        note("五聲道只取人聲那一軌", samples.count > 1400 && abs(middle - 8192) < 300)
+        let ok = samples.count > 1400 && abs(middle - 8192) < 300
+        note("五聲道只取人聲那一軌\(ok ? "" : "（\(samples.count) 個取樣，中間值 \(middle)）")", ok)
     }
 
     private func recognitionTests() async {
