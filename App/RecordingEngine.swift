@@ -303,7 +303,8 @@ final class RecordingEngine: NSObject, ObservableObject {
                     self.retrying = true
                     let sid = self.sessionID
                     QwenASRClient.transcribeOnce(pcm: pcm) { [weak self] text in
-                        guard let self, self.sessionID == sid else { return }
+                        // 重送期間原本的連線可能已經補上結果
+                        guard let self, self.sessionID == sid, self.state.phase == .finalizing else { return }
                         if let text, !text.isEmpty { self.handleTranscript(text) } else { self.publishError(msg) }
                     }
                 } else {
@@ -348,7 +349,10 @@ final class RecordingEngine: NSObject, ObservableObject {
         let quiet = now - max(state.stopAt, lastPartialAt)
         // 有整理的話，先送去整理，正式結果晚到再更正；不整理就沒有更正的機會，多等一下
         let enough = Settings.refineEnabled ? 0.8 : 3
-        if now - state.stopAt > 4 || (!state.partialText.isEmpty && quiet >= enough) {
+        if state.partialText.isEmpty, now - state.stopAt > 15 {
+            // 真的沒說話時伺服器會回空的結果；等到這時候都沒消息是連線卡住，用錄音重送
+            asr?.onError?("網路太慢，再說一次")
+        } else if !state.partialText.isEmpty, quiet >= enough || now - state.stopAt > 4 {
             handleTranscript(state.partialText)
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.settle(sid) }

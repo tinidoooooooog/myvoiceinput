@@ -7,10 +7,11 @@ from aiohttp import web
 
 HEAD = "明天下午三點"
 drops = 0
+hangs = 0
 
 
 async def asr(request):
-    global drops
+    global drops, hangs
     ws = web.WebSocketResponse()
     await ws.prepare(request)
     model, started, received = "", False, 0
@@ -26,7 +27,7 @@ async def asr(request):
             if not started:
                 await event("task-failed", error_message="audio before task-started")
                 break
-            if received == 0 and model != "count":
+            if received == 0 and model not in ("count", "late", "hang"):
                 await text(HEAD)
             received += len(msg.data)
             continue
@@ -35,7 +36,10 @@ async def asr(request):
         print(action, model, received, flush=True)
         if action == "run-task":
             model = data["payload"]["model"]
-            await asyncio.sleep(0.2)  # 逼客戶端先緩衝
+            if model == "hang" and hangs == 0:
+                hangs += 1
+                continue
+            await asyncio.sleep(6 if model == "late" else 0.2)  # 逼客戶端先緩衝
             started = True
             await event("task-started")
         elif action == "finish-task":
@@ -49,7 +53,7 @@ async def asr(request):
                 if model == "nofinal":
                     continue
                 await asyncio.sleep(1.0)
-            final = {"count": f"收到{received}", "drop": "重送成功"}.get(model, HEAD + "開會記得帶電腦")
+            final = {"count": f"收到{received}", "drop": "重送成功", "hang": "重送成功"}.get(model, HEAD + "開會記得帶電腦")
             await text(final, end=True)
             await event("task-finished")
     return ws

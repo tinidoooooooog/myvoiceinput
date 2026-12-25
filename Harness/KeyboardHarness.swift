@@ -167,6 +167,14 @@ final class HarnessController: UIViewController {
         await until { $0.phase == .refined }
         checkEngine("斷線後用錄音重送", engine.state.refinedText == "整理：重送成功")
 
+        await speak(asr: "late", llm: "echo")
+        await until { $0.phase == .refined || $0.phase == .error }
+        checkEngine("連線很慢時繼續等，不丟掉整句", engine.state.refinedText == "整理：明天下午三點開會記得帶電腦")
+
+        await speak(asr: "hang", llm: "echo")
+        await until { $0.phase == .refined || $0.phase == .error }
+        checkEngine("連線卡住時用錄音重送", engine.state.refinedText == "整理：重送成功")
+
         await speak(asr: "tail", llm: "slow")
         await until { $0.phase == .refining && $0.transcript.hasSuffix("電腦") }
         let first = engine.state.sessionID
@@ -194,7 +202,7 @@ final class HarnessController: UIViewController {
     }
 
     private func until(_ done: (DictationState) -> Bool) async {
-        for _ in 0..<80 where !done(engine.state) { await wait(0.1) }
+        for _ in 0..<250 where !done(engine.state) { await wait(0.1) }
     }
 
     private func checkEngine(_ name: String, _ ok: Bool) {
