@@ -41,9 +41,11 @@ targets:
               - voiceinput
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput
+        TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
       - target: VoiceInputKeyboard
@@ -77,4 +79,5 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.keyboard
+        TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: true
