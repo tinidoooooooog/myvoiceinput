@@ -177,7 +177,6 @@ final class HarnessController: UIViewController {
         engine.closeMicrophone = {}
         settingsTests()
         audioTests()
-        measureResampling()
         Settings.testServer = "127.0.0.1:8765"
         Settings.asrKey = "test-key"
         check("API Key 存進 Keychain，不留明文",
@@ -261,41 +260,22 @@ final class HarnessController: UIViewController {
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800),
               let data = buffer.floatChannelData else { return note("五聲道只取人聲那一軌", false) }
         buffer.frameLength = 4800
-        for channel in 0..<5 { for i in 0..<4800 { data[channel][i] = channel == 0 ? 0.25 : 0.9 } }
-        // 連送 10 包共 1 秒：重新取樣只有開頭會延遲十幾毫秒，不能每包都少一截
+        // 第一軌是 300 Hz 正弦波，其他軌是很大的雜訊；每包剛好 30 個週期，接起來應該是平滑的
+        for channel in 0..<5 { for i in 0..<4800 {
+            data[channel][i] = channel == 0 ? 0.25 * Float(sin(2 * Double.pi * 300 * Double(i) / 48000)) : (i % 2 == 0 ? 0.9 : -0.3)
+        } }
         var bytes = Data()
-        for _ in 0..<10 {
+        for _ in 0..<100 {
             guard let first = RecordingEngine.firstChannel(of: buffer),
                   let audio = RecordingEngine.convert(first, with: converter) else { break }
             bytes.append(audio.bytes)
         }
         let samples = bytes.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
-        let middle = samples.isEmpty ? 0 : Int(samples[samples.count / 2])
-        let ok = samples.count > 15600 && abs(middle - 8192) < 300
-        note("五聲道只取人聲那一軌\(ok ? "" : "（\(samples.count) 個取樣，中間值 \(middle)）")", ok)
-    }
-
-    private func measureResampling() {
-        let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
-        for method in [AVAudioConverterPrimeMethod.normal, .none, .pre] {
-            for (rate, size) in [(48000.0, 4800), (48000.0, 4096), (44100.0, 4410), (24000.0, 2400)] {
-                let source = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
-                let converter = AVAudioConverter(from: source, to: target)!
-                converter.primeMethod = method
-                var bytes = Data()
-                var t = 0
-                for _ in 0..<100 {
-                    let b = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(size))!
-                    b.frameLength = AVAudioFrameCount(size)
-                    for i in 0..<size { b.floatChannelData![0][i] = 0.5 * Float(sin(2 * Double.pi * 300 * Double(t) / rate)); t += 1 }
-                    if let a = RecordingEngine.convert(b, with: converter) { bytes.append(a.bytes) }
-                }
-                let s = bytes.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
-                // 300 Hz 正弦波相鄰取樣最多差約 1930；超過就是接縫斷掉
-                let jumps = zip(s, s.dropFirst()).filter { abs(Int($0) - Int($1)) > 2100 }.count
-                results.append("量測 prime=\(method.rawValue) \(Int(rate))/\(size)：應有 \(Int(Double(t) * 16000 / rate))，實得 \(s.count)，斷點 \(jumps)")
-            }
-        }
+        let peak = samples.map { abs(Int($0)) }.max() ?? 0
+        let jump = zip(samples, samples.dropFirst()).map { abs(Int($0) - Int($1)) }.max() ?? 0
+        // 10 秒應有 160000 個取樣；轉換器會暫存幾十毫秒，不能更多。相鄰取樣最多差約 965，更大就是接縫斷掉
+        let ok = samples.count > 158400 && abs(peak - 8192) < 300 && jump < 1050
+        note("五聲道只取人聲那一軌，連續不掉聲音\(ok ? "" : "（\(samples.count) 個取樣，最大 \(peak)，跳動 \(jump)）")", ok)
     }
 
     private func recognitionTests() async {
