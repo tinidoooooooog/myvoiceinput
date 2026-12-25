@@ -48,12 +48,15 @@ final class HarnessController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // 擴充裡由系統決定高度；App 內要自己允許
+        (field.keyboard.view as? UIInputView)?.allowsSelfSizing = true
+        field.keyboard.view.translatesAutoresizingMaskIntoConstraints = false
         field.becomeFirstResponder()
         Task { await run() }
     }
 
     private func run() async {
-        await wait(1.5)
+        for _ in 0..<20 where field.keyboard.viewIfLoaded?.window == nil { await wait(0.5) }
         check("鍵盤有載入", field.keyboard.viewIfLoaded?.window != nil)
 
         await dictate()
@@ -81,7 +84,7 @@ final class HarnessController: UIViewController {
         await wait(0.6)
         check("整理失敗留逐字稿", field.text == before + raw && orb?.mode == .idle)
 
-        await start()
+        await start(speaks: false)
         send { $0.phase = .error; $0.errorMessage = "沒聽到內容，再說一次" }
         await wait(0.6)
         check("沒聽到時不動文字", field.text == before && orb?.mode == .idle)
@@ -97,7 +100,7 @@ final class HarnessController: UIViewController {
         try? results.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
-    private func start() async {
+    private func start(speaks: Bool = true) async {
         // 等上一輪的提示收掉，並假裝主 App 還活著
         await wait(0.6)
         field.text = before
@@ -109,6 +112,7 @@ final class HarnessController: UIViewController {
         state.sessionID = UUID().uuidString
         send { $0.phase = .recording }
         await wait(0.3)
+        guard speaks else { return }
         send { $0.partialText = "嗯那個明天山點" }
         await wait(0.3)
         send { $0.partialText = "嗯那個明天三點，不對" }
