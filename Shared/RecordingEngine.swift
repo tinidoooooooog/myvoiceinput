@@ -6,19 +6,21 @@ import UIKit
 /// 主 App 維持 AVAudioSession + AVAudioEngine 常駐，鍵盤擴充透過
 /// Darwin notification 觸發開始/停止。待命時麥克風開著但音訊直接丟棄
 /// （橘點常亮是這個架構的代價）。心跳讓鍵盤知道引擎還活著。
+/// 鍵盤直接錄音時，同一套流程跑在鍵盤行程裡（role 是 keyboard），收音改由 WebMicrophone 提供。
 final class RecordingEngine: NSObject, ObservableObject {
-    static let shared = RecordingEngine()
-
+    enum Role { case app, keyboard }
     enum Source { case keyboard, app, action }
 
     /// 一次錄音怎麼結束的。每次錄音一份，下一句開始後，上一句的收尾仍用自己的。
     private final class Ending {
         enum Reason { case left, silence }
+        let id: String
         var auto: Reason?          // nil 是使用者自己按的
         var left = false           // 按了結束，但結果出來前就離開輸入框
         var copies = false         // 動作按鈕：結果放進剪貼簿
         var finishing = false      // 已停止收音，結果還沒存好
-        var task = UIBackgroundTaskIdentifier.invalid
+        var release: () -> Void = {}
+        init(id: String) { self.id = id }
     }
     private enum Outcome: Int { case saved, silent, failed }
 
@@ -34,7 +36,8 @@ final class RecordingEngine: NSObject, ObservableObject {
     @Published private(set) var noiseReductionOn = false
     @Published private(set) var noiseReductionFailed = false
 
-    private let engine = AVAudioEngine()
+    private let role: Role
+    private lazy var engine = AVAudioEngine()   // 鍵盤行程不能用，也不會建立
     private var asr: QwenASRClient?
     /// 音訊執行緒與主執行緒共用的資料，只在 audioQueue 上存取。
     private let audioQueue = DispatchQueue(label: "voiceinput.audio")
@@ -48,7 +51,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var refineTask: Task<Void, Never>?
     private var heartbeatTimer: Timer?
     private var observers: [AnyObject] = []
-    private var sessionID = ""
+    private(set) var sessionID = ""
     private var resumeAfterInterruption = false
     private var request = ASRRequest.fallback
     private var context: InputContext?
@@ -59,7 +62,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var restartAfterDictation = false
 
     @Published private(set) var source = Source.app
-    private var ending = Ending()
+    private var ending = Ending(id: "")
     private var watchdog: Timer?
     private var startedAt: TimeInterval = 0    // 開機後秒數
     private var lastWordAt: TimeInterval = 0
@@ -76,8 +79,14 @@ final class RecordingEngine: NSObject, ObservableObject {
         self.engine.stop()
     }
 
-    private override init() {
+    /// App 是不是在背景、請系統晚點再暫停（回傳的 closure 是「可以了」）。App 和鍵盤擴充的做法不同。
+    var isInBackground: () -> Bool = { false }
+    var keepAwake: () -> () -> Void = { {} }
+
+    init(role: Role) {
+        self.role = role
         super.init()
+        guard role == .app else { return }
         observers.append(DarwinNotify.observe(Shared.Notify.startDictation) { [weak self] in
             DispatchQueue.main.async { self?.beginDictation(context: SharedStore.takeContext(), source: .keyboard) }
         })
@@ -270,7 +279,7 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     private func updateLevel(_ new: Float) {
         level = new
-        SharedStore.audioLevel = new
+        if role == .app { SharedStore.audioLevel = new }
     }
 
     /// 說話約在 -45 到 -12 dBFS 之間，換算成 0...1 給波形用。
@@ -360,11 +369,11 @@ final class RecordingEngine: NSObject, ObservableObject {
         // 上一句的正式結果還沒到就開始下一句：上一句改在背後收完，不丟掉
         if ending.finishing, !asrDone { finishInBackground() }
         self.source = source
-        ending = Ending()
+        sessionID = UUID().uuidString
+        ending = Ending(id: sessionID)
         ending.copies = source == .action
         startedAt = uptime
         lastWordAt = startedAt
-        sessionID = UUID().uuidString
         self.context = context
         request = ASRRequest(model: Settings.asrModel, context: context?.before ?? "")
         lastPartialAt = 0
@@ -419,20 +428,25 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     @objc private func enteredBackground() { leftApp() }
 
-    private func keyboardLeft() {
+    /// 鍵盤直接錄音時，收音中途被系統拿走（來電、別的 App 搶走）。和待命時來電一樣處理。
+    func microphoneLost() { endAutomatically(.left) }
+
+    func keyboardLeft() {
         guard source == .keyboard else { return }
         if isRecording { endAutomatically(.left) } else { ending.left = true }
     }
 
     /// 通知沒送到時的保險，錄音中每 0.5 秒看一次。
     private func checkStillWanted() {
+        saveDraft()
+        if role == .keyboard { RecordingLog.update(sessionID) { _ in } }   // 記下最多用了多少記憶體
         let now = uptime
         let gone: Bool
         if source == .keyboard {
             let beat = SharedStore.keyboardBeat
             gone = now - max(startedAt, beat > now ? 0 : beat) > RecordingLimit.keyboard
         } else {
-            gone = UIApplication.shared.applicationState == .background && now - startedAt > RecordingLimit.keyboard
+            gone = isInBackground() && now - startedAt > RecordingLimit.keyboard
         }
         if gone {
             endAutomatically(.left)
@@ -453,8 +467,9 @@ final class RecordingEngine: NSObject, ObservableObject {
         case nil: texts = ending.left ? ["剛才錄的內容在歷史紀錄", "剛才沒聽到內容", "剛才錄的沒辨識成功"] : []
         }
         if !texts.isEmpty { SharedStore.saveNotice(texts[outcome.rawValue]) }
-        UIApplication.shared.endBackgroundTask(ending.task)
-        ending.task = .invalid
+        if role == .keyboard { SharedStore.removeDraft(ending.id) }
+        ending.release()
+        ending.release = {}
     }
 
     /// 只給「上一句還沒收完就開始下一句」用：拿保留的錄音重新辨識、整理，存進歷史。
@@ -479,7 +494,7 @@ final class RecordingEngine: NSObject, ObservableObject {
                 refined = (try? await RefineClient.refine(transcript: text, context: context,
                                                           vocabulary: SharedStore.vocabulary) { _ in }) ?? ""
             }
-            SharedStore.appendHistory(transcript: text, refined: refined.isEmpty ? text : refined)
+            SharedStore.appendHistory(id: sid, transcript: text, refined: refined.isEmpty ? text : refined)
             if !refined.isEmpty { SharedStore.addLateRefined(sessionID: sid, text: refined) }
             self.close(ending, .saved)
         }
@@ -537,6 +552,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         // 正式結果到了之後才斷線，不影響結果
         guard state.phase == .recording || state.phase == .finalizing else { return }
         lastFailure = failure.message
+        if role == .keyboard { RecordingLog.failed(sessionID, .connection, "\(failure.kind)") }
         let refusedAgain = failure.kind == .rejected && request == .fallback
         if failure.kind == .rejected { useFallback() }
         guard state.phase == .recording else {
@@ -552,6 +568,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             isRecording = false
             watchdog?.invalidate()
             audioQueue.sync { collecting = false }
+            if role == .keyboard { closeMicrophone() }
             updateLevel(0)
             publishError(failure.message)
             return
@@ -622,10 +639,8 @@ final class RecordingEngine: NSObject, ObservableObject {
         if copies { ending.copies = true }
         ending.finishing = true
         // 來電等情況會同時關掉收音，App 可能馬上被系統暫停；要一點時間把結果存好
-        ending.task = UIApplication.shared.beginBackgroundTask {
-            UIApplication.shared.endBackgroundTask(ending.task)
-            ending.task = .invalid
-        }
+        ending.release = keepAwake()
+        if role == .keyboard { closeMicrophone() }   // 待命才讓麥克風一直開著
         updateLevel(0)
         audioQueue.sync {
             if !pcmBuffer.isEmpty { sink?.sendAudio(pcmBuffer) }
@@ -739,6 +754,7 @@ final class RecordingEngine: NSObject, ObservableObject {
                 if refined.isEmpty { failure = "整理結果是空的" }
             } catch {
                 failure = error.localizedDescription
+                if self.role == .keyboard, !Task.isCancelled { RecordingLog.failed(sid, .connection, "refine") }
             }
             // 中途停頓過的話，剛才可能只先整理到前半段；正式結果還沒到就等一下再收尾，
             // 到了而且比較完整，handleFinal 會取消這次、整段重新整理
@@ -749,7 +765,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             guard !Task.isCancelled else { return }
             guard self.sessionID == sid else {
                 // 下一句已經開始錄：這句照樣進歷史，並通知鍵盤補換
-                SharedStore.appendHistory(transcript: transcript, refined: failure.isEmpty ? refined : transcript)
+                SharedStore.appendHistory(id: sid, transcript: transcript, refined: failure.isEmpty ? refined : transcript)
                 if failure.isEmpty { SharedStore.addLateRefined(sessionID: sid, text: refined) }
                 self.close(ending, .saved)
                 return
@@ -770,7 +786,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     }
 
     private func finishSession(transcript: String, refined: String) {
-        SharedStore.appendHistory(transcript: transcript, refined: refined)
+        SharedStore.appendHistory(id: sessionID, transcript: transcript, refined: refined)
         if ending.copies {
             UIPasteboard.general.string = refined
             autoCopied = true
@@ -781,7 +797,15 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     private func publish(_ s: DictationState) {
         state = s
-        SharedStore.saveState(s)
+        // 鍵盤裡的引擎和鍵盤在同一個行程，直接讀 state 就好；共用的那份留給主 App 寫
+        if role == .app { SharedStore.saveState(s) } else { saveDraft() }
+    }
+
+    /// 鍵盤隨時可能被系統關掉，已經辨識到的字先留一份，下次打開時救進歷史。
+    private func saveDraft() {
+        guard role == .keyboard, isRecording || ending.finishing else { return }
+        SharedStore.saveDraft(id: sessionID, text: state.transcript.isEmpty ? state.partialText : state.transcript,
+                              recording: isRecording)
     }
 
     private func publishError(_ msg: String, _ outcome: Outcome = .failed) {
@@ -789,6 +813,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         s.phase = .error
         s.errorMessage = msg
         publish(s)
+        if role == .keyboard { SharedStore.removeDraft(sessionID) }
         close(ending, outcome)
     }
 }

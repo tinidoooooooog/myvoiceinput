@@ -83,7 +83,9 @@ struct RootView: View {
 
     /// 自動結束後說一聲。鍵盤和 App 共用同一句，誰先出現就由誰說。
     private func showNotice() {
-        guard scenePhase == .active, !engine.isRecording, let new = SharedStore.takeNotice() else { return }
+        guard scenePhase == .active, !engine.isRecording else { return }
+        SharedStore.recoverDrafts()
+        guard let new = SharedStore.takeNotice() else { return }
         notice = new
     }
 }

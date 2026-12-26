@@ -51,7 +51,10 @@ struct HistoryView: View {
         .sensoryFeedback(.success, trigger: copiedID) { _, new in new != nil }
     }
 
-    private func reload() { items = SharedStore.loadHistory() }
+    private func reload() {
+        SharedStore.recoverDrafts()
+        items = SharedStore.loadHistory()
+    }
 
     private func title(of day: Date) -> String {
         if Calendar.current.isDateInToday(day) { return "今天" }

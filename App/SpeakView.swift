@@ -9,6 +9,7 @@ struct SpeakView: View {
 
     @State private var hasKey = !Settings.asrKey.isEmpty
     @State private var keyboardReady = Shared.defaults.bool(forKey: Shared.Key.keyboardReady)
+    @State private var keyboardRecording = Settings.keyboardRecording
     @State private var showsKeyboardGuide = false
     @State private var stampedSession = ""
     @State private var copied = false
@@ -59,6 +60,7 @@ struct SpeakView: View {
         engine.refreshPermission()
         hasKey = !Settings.asrKey.isEmpty
         keyboardReady = Shared.defaults.bool(forKey: Shared.Key.keyboardReady)
+        keyboardRecording = Settings.keyboardRecording
     }
 
     // MARK: - 卡片
@@ -99,9 +101,7 @@ struct SpeakView: View {
                 Text("鍵盤待命").font(.headline)
             }
             .tint(.green)
-            Text(engine.standbyOn
-                 ? "可以到其他 App 用免拍字鍵盤說話了。橘色麥克風燈會亮著，沒按下麥克風時的聲音不會存、也不會送出。"
-                 : "打開後，才能在其他 App 用免拍字鍵盤說話。")
+            Text(standbyNote)
                 .font(.subheadline).foregroundStyle(.secondary)
             if engine.standbyOn, engine.noiseReductionOn || engine.noiseReductionFailed {
                 Text(engine.noiseReductionOn ? "降噪已開啟。" : "降噪沒開成功，現在用一般收音。")
@@ -109,6 +109,15 @@ struct SpeakView: View {
             }
         }
         .modifier(Card())
+    }
+
+    private var standbyNote: String {
+        if engine.standbyOn {
+            return "可以到其他 App 用免拍字鍵盤說話了。橘色麥克風燈會亮著，沒按下麥克風時的聲音不會存、也不會送出。"
+        }
+        return keyboardRecording
+            ? "鍵盤現在可以直接說話，平常不用開。鍵盤收不到聲音時再打開。"
+            : "打開後，才能在其他 App 用免拍字鍵盤說話。"
     }
 
     private var hasText: Bool {
@@ -339,7 +348,7 @@ struct KeyboardGuide: View {
                     step(4, "打開「允許完整取用」")
                     step(5, "在任何輸入框長按地球鍵，切到免拍字鍵盤")
                 } footer: {
-                    Text("如果沒看到「鍵盤」，請到 設定 › 一般 › 鍵盤 › 鍵盤 › 新增鍵盤。\n\n完整取用讓鍵盤能和免拍字 App 溝通。沒有它，鍵盤收不到你說的話。第一次切過去後，首頁這一步就會打勾。")
+                    Text("如果沒看到「鍵盤」，請到 設定 › 一般 › 鍵盤 › 鍵盤 › 新增鍵盤。\n\n完整取用讓鍵盤能收音，也能和免拍字 App 溝通。沒有它，鍵盤收不到你說的話。第一次切過去後，首頁這一步就會打勾。")
                 }
             }
             .safeAreaInset(edge: .bottom) {

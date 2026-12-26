@@ -11,6 +11,7 @@ struct SettingsDraft: Equatable {
     var refineEnabled = Settings.refineEnabled
     var usesFieldContext = Settings.usesFieldContext
     var noiseReduction = Settings.noiseReduction
+    var keyboardRecording = Settings.keyboardRecording
     var systemPrompt = Settings.systemPrompt.isEmpty ? RefineClient.systemPrompt : Settings.systemPrompt
 
     var usesDefaultPrompt: Bool { systemPrompt == RefineClient.systemPrompt }
@@ -25,6 +26,7 @@ struct SettingsDraft: Equatable {
         Settings.refineEnabled = refineEnabled
         Settings.usesFieldContext = usesFieldContext
         Settings.noiseReduction = noiseReduction
+        Settings.keyboardRecording = keyboardRecording
         if !usesFieldContext { SharedStore.clearContext() }
         Settings.systemPrompt = usesDefaultPrompt ? "" : systemPrompt
     }
@@ -100,6 +102,12 @@ struct ListeningSettings: View {
     @Binding var draft: SettingsDraft
 
     var body: some View {
+        Section {
+            Toggle("鍵盤直接錄音（實驗）", isOn: $draft.keyboardRecording).tint(.green)
+            NavigationLink("鍵盤錄音紀錄") { RecordingLogView() }
+        } footer: {
+            Text("在其他 App 按鍵盤上的麥克風就能說話，不用先開待命。鍵盤收不到聲音時，會請你改開待命。這不是 iOS 正式開放的做法，系統更新後可能失效。")
+        }
         Section {
             Toggle("參考輸入框前文", isOn: $draft.usesFieldContext).tint(.green)
         } footer: {

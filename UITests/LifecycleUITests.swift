@@ -162,7 +162,7 @@ final class RealKeyboardUITests: XCTestCase {
         if !host.buttons["開始說話"].exists { print(host.debugDescription); picture("沒有鍵盤") }
         XCTAssertTrue(host.buttons["開始說話"].exists, "鍵盤沒有出現")
         host.buttons["開始說話"].tap()
-        for _ in 0..<30 where !value(fieldA).hasSuffix(head) { pause(0.2) }
+        for _ in 0..<50 where !value(fieldA).hasSuffix(head) { pause(0.2) }
         let sending = isSending()
         print("KEYBOARD 開始：A=\(value(fieldA))，送出聲音 \(sending)")
         XCTAssertTrue(sending)
@@ -229,6 +229,80 @@ final class RealKeyboardUITests: XCTestCase {
         pause(1)
         picture("歷史")
         print("KEYBOARD 歷史 \(app.staticTexts.matching(identifier: "明天下午三點開會記得帶電腦").count) 筆")
+        directRecording()
+    }
+
+    /// 鍵盤直接錄音：待命關掉、主 App 也關掉，只剩鍵盤自己。
+    private func directRecording() {
+        app.launch()   // 會清掉上面那幾筆歷史
+        if app.switches["鍵盤待命"].firstMatch.value as? String == "1" { app.switches["鍵盤待命"].switches.firstMatch.tap() }
+        pause(1)
+        picture("直接錄音-待命關閉")
+        app.terminate()
+        host.activate()
+        host.buttons["收鍵盤"].tap()
+        fieldA.tap()
+        pause(3)
+        picture("直接錄音-還沒按")
+        print("KEYBOARD 記憶體，還沒按：\(server("memory"))")
+
+        var text = talk()
+        picture("直接錄音-錄音中")
+        print("KEYBOARD 記憶體，錄音中：\(server("memory"))")
+        host.buttons["結束錄音"].tap()
+        pause(3)
+        checkStopped("直接錄音-按結束", field: text + "開會記得帶電腦")
+
+        text = talk()
+        openControlCenter()
+        let sending = isSending()
+        print("KEYBOARD \(sending ? "ok" : "FAIL") 直接錄音-控制中心：繼續錄 \(sending)")
+        picture("直接錄音-控制中心")
+        XCUIDevice.shared.press(.home)
+        pause(1)
+        host.activate()
+        fieldB.tap()
+        checkStopped("直接錄音-換輸入框", field: text)
+        pause(3)
+
+        fieldA.tap()
+        text = talk()
+        host.buttons["換對話"].tap()
+        checkStopped("直接錄音-換對話", field: "別的對話")
+        pause(3)
+
+        text = talk()
+        XCUIDevice.shared.press(.home)
+        checkStopped("直接錄音-回主畫面", field: text)
+
+        text = talk()
+        lock()
+        checkStopped("直接錄音-鎖定螢幕", field: text) { unlock() }
+
+        text = talk()
+        host.buttons["收鍵盤"].tap()
+        checkStopped("直接錄音-收鍵盤", field: text)
+
+        text = talk()
+        print("KEYBOARD 關掉鍵盤行程：\(server("kill-keyboard"))")
+        checkStopped("直接錄音-鍵盤被系統關掉", field: text)
+
+        app.launchArguments = []   // 不用測試畫面，才不會清掉歷史
+        app.launch()
+        app.tabBars.buttons["歷史"].tap()
+        pause(1)
+        picture("直接錄音-歷史")
+        let rows = app.staticTexts.allElementsBoundByIndex.map(\.label).filter { $0.hasPrefix(head) }
+        print("KEYBOARD 直接錄音歷史：\(rows)")
+        XCTAssertEqual(rows.count, 7, "每一句都要在歷史裡，而且只有一筆")
+        app.tabBars.buttons["設定"].tap()
+        for _ in 0..<3 where !app.buttons["鍵盤錄音紀錄"].isHittable { app.swipeUp() }
+        app.buttons["鍵盤錄音紀錄"].tap()
+        pause(1)
+        picture("直接錄音-紀錄")
+        for row in app.cells.allElementsBoundByIndex.map(\.label) + app.staticTexts.allElementsBoundByIndex.map(\.label) where row.contains("MB") {
+            print("KEYBOARD 紀錄：\(row)")
+        }
     }
 }
 

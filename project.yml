@@ -71,6 +71,7 @@ targets:
       properties:
         CFBundleDisplayName: 免拍字鍵盤
         CFBundleLocalizations: [zh-Hant]
+        NSMicrophoneUsageDescription: 在鍵盤上直接說話時使用麥克風，音訊串流送往你設定的雲端辨識服務。
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -93,7 +94,8 @@ targets:
       - Harness
       - Shared
       - path: Keyboard/KeyboardViewController.swift
-      - path: App/RecordingEngine.swift
+      - path: Keyboard/WebMicrophone.swift
+      - path: App/AppEngine.swift
     info:
       path: Harness/Info.plist
       properties:

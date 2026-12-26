@@ -23,6 +23,7 @@ enum Shared {
         static let inputContext  = "inputContext"         // InputContext，取用一次就刪
         static let keyboardBeat  = "keyboardBeat"         // 錄音中鍵盤的報到，開機後秒數
         static let notice        = "notice"               // 下次看到鍵盤或 App 要說的一句話，看過就刪
+        static let drafts        = "keyboardDrafts"       // [Draft]，鍵盤直接錄音還沒存好的句子
         static let lateRefined   = "lateRefined"          // [[sessionID, 整理版]]
         static let audioLevel    = "audioLevel"           // 0...1，錄音時的即時音量
         static let keyboardReady = "keyboardReady"        // 鍵盤曾在完整取用下開啟過
@@ -68,6 +69,11 @@ struct InputContext: Codable, Equatable {
     var before = ""
     var after = ""
     var savedAt: TimeInterval = Date().timeIntervalSince1970
+
+    /// 只取游標附近的一小段
+    var clipped: InputContext {
+        InputContext(before: String(before.suffix(500)), after: String(after.prefix(200)), savedAt: savedAt)
+    }
 }
 
 enum SharedStore {
@@ -126,10 +132,7 @@ enum SharedStore {
 
     // MARK: 輸入框前文（鍵盤寫、主 App 讀）
     static func saveContext(_ context: InputContext) {
-        var c = context
-        c.before = String(c.before.suffix(500))
-        c.after = String(c.after.prefix(200))
-        Shared.defaults.set(try? JSONEncoder().encode(c), forKey: Shared.Key.inputContext)
+        Shared.defaults.set(try? JSONEncoder().encode(context.clipped), forKey: Shared.Key.inputContext)
     }
     static func clearContext() { Shared.defaults.removeObject(forKey: Shared.Key.inputContext) }
     /// 取出就刪。只有鍵盤開始的錄音會呼叫；超過 5 秒的是別次留下的，不採用。
@@ -155,6 +158,42 @@ enum SharedStore {
         DarwinNotify.post(Shared.Notify.stateChanged)
     }
 
+    // MARK: 鍵盤直接錄音的草稿
+    struct Draft: Codable {
+        var id: String
+        var text: String
+        var recording: Bool        // 還在收音；false 是已經結束、在等結果
+        var pid = getpid()
+        var at = ProcessInfo.processInfo.systemUptime
+    }
+    private static var drafts: [Draft] {
+        get { Shared.defaults.data(forKey: Shared.Key.drafts).flatMap { try? JSONDecoder().decode([Draft].self, from: $0) } ?? [] }
+        set {
+            if newValue.isEmpty { Shared.defaults.removeObject(forKey: Shared.Key.drafts) }
+            else { Shared.defaults.set(try? JSONEncoder().encode(newValue), forKey: Shared.Key.drafts) }
+        }
+    }
+    static func saveDraft(id: String, text: String, recording: Bool) {
+        save(Draft(id: id, text: text, recording: recording))
+    }
+    static func save(_ draft: Draft) { drafts = drafts.filter { $0.id != draft.id }.suffix(4) + [draft] }
+    static func removeDraft(_ id: String) {
+        let left = drafts.filter { $0.id != id }
+        if left.count != drafts.count { drafts = left }
+    }
+    /// 鍵盤行程不見了（或被系統暫停）：已經辨識到的字存進歷史。
+    /// 只是被暫停的話，之後收完會用同一個編號換成完整版，不會變成兩筆。
+    static func recoverDrafts() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let lost = drafts.filter { $0.pid != getpid() && ($0.at > now || now - $0.at > RecordingLimit.keyboard) }
+        for draft in lost {
+            removeDraft(draft.id)
+            if !draft.text.isEmpty { appendHistory(id: draft.id, transcript: draft.text, refined: draft.text) }
+            saveNotice(draft.text.isEmpty ? "已自動結束，沒辨識成功" : "已自動結束，內容在歷史紀錄")
+            if draft.recording { RecordingLog.failed(draft.id, .closed, "") }
+        }
+    }
+
     // MARK: 歷史
     struct HistoryItem: Codable, Identifiable {
         var id: String = UUID().uuidString
@@ -168,9 +207,15 @@ enum SharedStore {
         else { return [] }
         return items
     }
-    static func appendHistory(transcript: String, refined: String) {
+    /// 同一個編號再存一次是更新，不會多一筆。
+    static func appendHistory(id: String = UUID().uuidString, transcript: String, refined: String) {
         var items = loadHistory()
-        items.insert(HistoryItem(transcript: transcript, refined: refined), at: 0)
+        if let index = items.firstIndex(where: { $0.id == id }) {
+            items[index].transcript = transcript
+            items[index].refined = refined
+        } else {
+            items.insert(HistoryItem(id: id, transcript: transcript, refined: refined), at: 0)
+        }
         items = Array(items.prefix(200))
         if let data = try? JSONEncoder().encode(items) {
             Shared.defaults.set(data, forKey: Shared.Key.historyJSON)

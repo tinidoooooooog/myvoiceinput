@@ -4,7 +4,7 @@ import UIKit
 final class KeyboardPanelView: UIView {
     enum Screen: Equatable {
         case needsFullAccess
-        case needsStandby
+        case needsStandby(String)
         case idle(String)
         case recording(seconds: Int, quiet: Bool)
         case processing(String)
@@ -158,11 +158,13 @@ final class KeyboardPanelView: UIView {
         var orbMode = MicOrbView.Mode.idle
         var hintText = ""
         var recording = false
+        var needsStandby = false
         switch new {
         case .needsFullAccess:
             steps.text = "還差一步：打開「允許完整取用」\n設定 › 一般 › 鍵盤 › 鍵盤 › 免拍字鍵盤"
-        case .needsStandby:
-            hintText = "先開啟待命，才能說話"
+        case .needsStandby(let text):
+            needsStandby = true
+            hintText = text
         case .idle(let text), .problem(let text):
             hintText = text
         case .recording(let seconds, let quiet):
@@ -181,12 +183,12 @@ final class KeyboardPanelView: UIView {
         // 每秒更新時間不需要重跑整段轉場
         if case .recording = old, recording { return }
 
-        let showsOrb = new != .needsFullAccess && new != .needsStandby
+        let showsOrb = new != .needsFullAccess && !needsStandby
         orb.setMode(orbMode, animated: animated)
         orb.isUserInteractionEnabled = showsOrb
         orb.accessibilityElementsHidden = !showsOrb
         orb.isAccessibilityElement = showsOrb
-        standbyButton.isUserInteractionEnabled = new == .needsStandby
+        standbyButton.isUserInteractionEnabled = needsStandby
         for view in controls { view.isUserInteractionEnabled = !recording }
 
         if !hintText.isEmpty, hint.text != hintText {
@@ -201,7 +203,7 @@ final class KeyboardPanelView: UIView {
 
         let changes = {
             self.orb.alpha = showsOrb ? 1 : 0
-            self.standbyButton.alpha = new == .needsStandby ? 1 : 0
+            self.standbyButton.alpha = needsStandby ? 1 : 0
             self.steps.alpha = new == .needsFullAccess ? 1 : 0
             self.hint.alpha = hintText.isEmpty ? 0 : 1
             self.brand.alpha = recording ? 0 : 1

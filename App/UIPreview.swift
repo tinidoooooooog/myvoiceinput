@@ -32,6 +32,7 @@ struct UIPreview: View {
         case "app-listening": NavigationStack {
             Form { ListeningSettings(draft: .constant(SettingsDraft())) }.navigationTitle("設定")
         }
+        case "app-log": NavigationStack { RecordingLogView() }.tint(.ink)
         case "app-usage": usage(UsageView.Part.allCases)
         case "app-usage-details": usage([.details])
         case "app-usage-models": usage([.models])
@@ -61,6 +62,21 @@ struct UIPreview: View {
         store.add(id: "other", kind: .refine, model: "my-own-model", region: .singapore, usage: ModelUsage(input: 700, output: 30), at: now)
     }
 
+    private static func seedLog() {
+        RecordingLog.clear()
+        let samples: [(RecordingLog.Kind, String)] = [
+            (.closed, ""), (.connection, "connection"), (.capture, "timeout"), (.permission, "NotAllowedError"), (.ok, ""),
+        ]
+        for (kind, detail) in samples {
+            RecordingLog.update(kind.rawValue) {
+                $0.kind = kind
+                $0.detail = detail
+                $0.freeMB = 120
+                if kind == .ok || kind == .connection { $0.opened = 0.4; $0.released = true }
+            }
+        }
+    }
+
     /// 像說話的音量：一字一頓，中間有停頓。
     static func speech(at t: TimeInterval) -> CGFloat {
         let phrase = t.truncatingRemainder(dividingBy: 2.6) < 2.1 ? 1.0 : 0.0
@@ -82,8 +98,10 @@ struct UIPreview: View {
             Settings.asrModel = Settings.defaultASRModel + "#tail"
             Settings.refineEnabled = false
             SharedStore.clearHistory()
+            RecordingLog.clear()
             return
         }
+        if name == "app-log" { seedLog() }
         if name.hasPrefix("app-usage") || name == "app-settings" { seedUsage() }
         for item in [("報價單改成三百，三百五十元今天寄出", "報價單改成350元，今天寄出"),
                      ("呃我晚點到你們先點餐", "我晚點到，你們先點餐"), (raw, refined)] {
@@ -173,7 +191,9 @@ private struct KeyboardStage: View {
 
     private func run() async {
         switch name {
-        case "kb-standby": screen = .needsStandby
+        case "kb-standby": screen = .needsStandby("先開啟待命，才能說話")
+        case "kb-blocked": screen = .needsStandby("鍵盤收不到聲音，請開啟待命")
+        case "kb-opening": screen = .processing("正在開麥克風")
         case "kb-access": screen = .needsFullAccess
         case "kb-notice": screen = .idle("太久沒說話，已結束並存進歷史")
         case "kb-problem": screen = .problem("沒聽到內容，再說一次")

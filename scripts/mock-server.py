@@ -87,7 +87,7 @@ async def asr(request):
             if model == "quiet":
                 await event("task-finished")
                 continue
-            final = {"count": f"收到{received}", "params": summary, "cut": f"補送{received}|{summary}", "cut2": f"補送{received}",
+            final = {"count": f"收到{received}", "params": summary, "cut": f"補送{received}|{summary}", "cut2": f"補送{received}", "cut3": f"補送{received}",
                      "fallback": f"退回{name[-9:]}{received}|{summary}", "drop": "重送成功", "hang": "重送成功"}.get(model, HEAD + "開會記得帶電腦")
             # 用量是這次任務的累計：中間先回一部分，結束時回全部。其他模型不回，讓客戶端估算
             counted = model == "fallback"
@@ -132,7 +132,20 @@ async def kill_keyboard(request):
     return web.Response(text=str(await process.wait()))
 
 
+async def memory(request):
+    """鍵盤和 WebKit 各行程實際佔用的記憶體（MB）。"""
+    process = await asyncio.create_subprocess_exec("ps", "-axo", "rss=,comm=", stdout=asyncio.subprocess.PIPE)
+    found = []
+    for line in (await process.communicate())[0].decode().splitlines():
+        rss, _, name = line.strip().partition(" ")
+        name = name.strip().rsplit("/", 1)[-1]
+        if name == "VoiceInputKeyboard" or "WebKit" in name:
+            found.append(f"{name} {int(rss) // 1024}")
+    return web.Response(text="、".join(found))
+
+
 app = web.Application()
 app.add_routes([web.get("/asr", asr), web.post("/v1/chat/completions", chat),
-                web.get("/received", received_total), web.get("/kill-keyboard", kill_keyboard)])
+                web.get("/received", received_total), web.get("/kill-keyboard", kill_keyboard),
+                web.get("/memory", memory)])
 web.run_app(app, host="127.0.0.1", port=8765, print=None)

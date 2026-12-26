@@ -56,14 +56,17 @@ ui_tests() {
 }
 LIFECYCLE=0; ui_tests LifecycleUITests || LIFECYCLE=1
 ui_tests RealKeyboardUITests || LIFECYCLE=1
+# 鍵盤用的（假）金鑰應該來自共用的 Keychain，不是明文備份
+GROUP=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" groups | awk '{print $NF}' | head -1)
+if plutil -p "$GROUP"/Library/Preferences/*.plist | grep -q asrKeyFallback; then echo "KEYCHAIN 有明文備份"; else echo "KEYCHAIN 沒有明文備份"; fi
 grep -q "RESULT PASS" captures/keyboard-results.txt
 [ $LIFECYCLE = 0 ]
 
 open_screen app-first 8   # 第一次啟動較慢，先暖機
 for style in light dark; do
   xcrun simctl ui "$UDID" appearance $style
-  for name in kb-idle kb-recording kb-standby kb-access kb-problem kb-notice kb-done \
-              app-first app-result app-notice app-history app-vocabulary app-settings app-listening app-guide \
+  for name in kb-idle kb-opening kb-recording kb-standby kb-blocked kb-access kb-problem kb-notice kb-done \
+              app-first app-result app-notice app-history app-vocabulary app-settings app-listening app-log app-guide \
               app-usage app-usage-models app-usage-rates app-usage-clear; do
     shot "$name" "$style-$name"
   done
@@ -73,5 +76,5 @@ xcrun simctl ui "$UDID" appearance light
 record app-demo light-app-demo
 
 xcrun simctl ui "$UDID" content_size accessibility-extra-large
-for name in kb-idle kb-access kb-notice app-first app-result app-notice app-settings app-listening app-usage app-usage-details app-usage-models app-usage-rates app-usage-clear; do shot "$name" "large-$name"; done
+for name in kb-idle kb-opening kb-blocked kb-access kb-notice app-first app-result app-notice app-settings app-listening app-log app-usage app-usage-details app-usage-models app-usage-rates app-usage-clear; do shot "$name" "large-$name"; done
 xcrun simctl ui "$UDID" content_size large

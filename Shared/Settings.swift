@@ -10,8 +10,15 @@ import Security
 enum Settings {
     private static var d: UserDefaults { Shared.defaults }
 
-    /// UI check 的假伺服器，只有測試 App 會設定。
-    static var testServer: String?
+    /// UI check 的假伺服器。只有模擬器的 Debug 版能改，正式版永遠是 nil
+    #if DEBUG && targetEnvironment(simulator)
+    static var testServer: String? {
+        get { d.string(forKey: "testServer") }   // 放共用區，鍵盤行程也讀得到
+        set { d.set(newValue, forKey: "testServer") }
+    }
+    #else
+    static let testServer: String? = nil
+    #endif
 
     /// 舊版的 Keychain 寫入一直失敗，金鑰都在明文備份裡；搬進 Keychain 後刪掉備份。
     static func migratePlaintextKeys() {
@@ -87,6 +94,11 @@ enum Settings {
     static var noiseReduction: Bool {
         get { d.bool(forKey: "noiseReduction") }
         set { d.set(newValue, forKey: "noiseReduction") }
+    }
+    /// 鍵盤自己收音，不必先開待命。實驗功能，測試版預設開
+    static var keyboardRecording: Bool {
+        get { d.object(forKey: "keyboardRecording") as? Bool ?? true }
+        set { d.set(newValue, forKey: "keyboardRecording") }
     }
     /// 1 美元換多少新台幣。固定值，使用者可以改；不連外抓即時匯率
     static let defaultUSDToTWD = 33.0

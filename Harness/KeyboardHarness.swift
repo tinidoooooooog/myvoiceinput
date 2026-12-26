@@ -142,6 +142,7 @@ final class HarnessController: UIViewController {
         await keyboardFollowUps()
         await engineTests()
         await leavingTests()
+        await directTests()
 
         let failed = results.contains { $0.hasPrefix("FAIL") }
         results.append(failed ? "RESULT FAIL" : "RESULT PASS")
@@ -303,7 +304,7 @@ final class HarnessController: UIViewController {
         field.becomeFirstResponder()
         await wait(1)
         tapMic()
-        for _ in 0..<40 where field.text != before + (text ?? head) { await wait(0.1) }
+        for _ in 0..<80 where field.text != before + (text ?? head) { await wait(0.1) }
         await wait(0.4)
         if !engine.isRecording || engine.source != .keyboard || field.text != before + (text ?? head) {
             check("用鍵盤開始說話（\(asr)）", false)
@@ -342,10 +343,11 @@ final class HarnessController: UIViewController {
         await wait(1.2)
         let later = await received()
         let saved = SharedStore.loadHistory().map(\.transcript)
-        let ok = took <= limit && !engine.isRecording && sent > 0 && sent == later && saved == [full] && engine.standbyOn
+        let ok = took <= limit && !engine.isRecording && sent > 0 && sent == later && saved == [full]
+            && RecordingEngine.shared.standbyOn == !direct && !microphone.isCapturing
             && field.text == text ?? (before + head) && other.text == "別的對話" && shownNotice == notice ?? endedNotice
         results.append("\(ok ? "ok  " : "FAIL") \(name)（\(String(format: "%.1f", took)) 秒停）"
-            + (ok ? "" : "｜送出 \(sent)→\(later)｜歷史 \(saved)｜待命 \(engine.standbyOn)｜\(field.text ?? "")｜\(other.text ?? "")｜\(shownNotice ?? "沒有提示")"))
+            + (ok ? "" : "｜送出 \(sent)→\(later)｜歷史 \(saved)｜待命 \(RecordingEngine.shared.standbyOn)｜鍵盤收音 \(microphone.isCapturing)｜\(field.text ?? "")｜\(other.text ?? "")｜\(shownNotice ?? "沒有提示")"))
     }
 
     private func checkStillRecording(_ name: String, seconds: Double) async {
@@ -411,6 +413,222 @@ final class HarnessController: UIViewController {
         await silenceTests()
         await afterLeavingTests()
         engine.setStandby(false)
+    }
+
+    // MARK: - 鍵盤直接錄音：真的鍵盤＋真的 WebKit 收音（模擬器裡的聲音由 WebKit 提供）
+
+    private var microphone: WebMicrophone { field.keyboard.microphone }
+    private var direct: Bool { engine === RecordingEngine.keyboard }
+
+    private func reopen() async {
+        field.resignFirstResponder()
+        await wait(0.8)
+        field.becomeFirstResponder()
+        await wait(1.5)
+    }
+
+    /// 直接在收音頁面裡執行，用來製造故障
+    private func page(_ script: String) { microphone.webView?.evaluateJavaScript(script + "; 0", completionHandler: nil) }
+
+    /// 按下、等真的開始收音；不看即時文字
+    private func press(until seconds: Double) async {
+        tapMic()
+        for _ in 0..<80 where !engine.isRecording { await wait(0.1) }
+        await wait(seconds)
+    }
+
+    private func directTests() async {
+        engine = .keyboard
+        defer { engine = .shared }
+        RecordingLog.clear()
+        note("鍵盤直接錄音預設開", Shared.defaults.object(forKey: "keyboardRecording") == nil && Settings.keyboardRecording)
+        Settings.keyboardRecording = false
+        await reopen()
+        check("關掉實驗開關：照舊請使用者開待命，也不載入收音頁面",
+              panel?.screen == .needsStandby("先開啟待命，才能說話") && microphone.webView == nil)
+        Settings.keyboardRecording = true
+        _ = SharedStore.takeNotice()
+        field.resignFirstResponder()
+        await wait(0.8)
+        let empty = Memory.usedMB
+        field.becomeFirstResponder()
+        await wait(2)
+        let loaded = Memory.usedMB
+        check("沒開待命也能說話，還沒按之前不開麥克風",
+              panel?.screen == .idle("點一下開始說話") && microphone.webView != nil && !microphone.isCapturing)
+
+        usage.clear()
+        await talk()
+        check("鍵盤直接錄音，邊講邊出字；主 App 沒有動",
+              field.text == before + head && microphone.isCapturing && orb?.mode == .recording
+              && !RecordingEngine.shared.isRecording && !RecordingEngine.shared.standbyOn)
+        let sent = await received()
+        await wait(3)
+        let rate = Double(await received() - sent) / 3
+        note("收音沒有掉聲音（每秒 \(Int(rate)) 位元組，應為 32000）", abs(rate - 32000) < 4000)
+        let recording = Memory.usedMB
+        tapMic()
+        let stop = Date()
+        while microphone.isCapturing, -stop.timeIntervalSinceNow < 3 { await wait(0.02) }
+        let took = -stop.timeIntervalSinceNow
+        note("按結束就放開麥克風（\(String(format: "%.2f", took)) 秒）", took < 1)
+        await finished()
+        check("結束後補齊句尾", field.text == before + full)
+        let once = usage.report(nil)
+        checkUsage("鍵盤直接錄音只辨識一次、只算一句",
+                   lines(.asr, in: once).first?.calls == 1 && once.sentences == 1 && once.seconds > 3
+                   && SharedStore.loadHistory().map(\.transcript) == [full], once)
+        let after = await received()
+        await wait(1.5)
+        let later = await received()
+        note("結束後不再送聲音", after == later)
+        let log = RecordingLog.all.first
+        note("紀錄：\(log?.note ?? "沒有")", log?.kind == .ok && log?.released == true && log?.opened != nil)
+        results.append("ok   記憶體（測試 App，不是鍵盤行程）：載入前 \(empty) MB，頁面載好 \(loaded) MB，錄音中 \(recording) MB")
+
+        await directFlowTests()
+        await directLeavingTests()
+        await directFailureTests()
+        draftTests()
+    }
+
+    private func directFlowTests() async {
+        await talk(llm: "echo")
+        tapMic()
+        await finished()
+        check("鍵盤直接錄音，整理版換上", field.text == before + "整理：" + full)
+        press("改回逐字稿")
+        await wait(0.4)
+        check("鍵盤直接錄音，改回逐字稿", field.text == before + full)
+
+        resetForTalk(asr: "params", llm: "context")
+        await wait(1.5)
+        await press(until: 1)
+        tapMic()
+        await finished()
+        checkEngine("鍵盤直接錄音也讀前文",
+                    engine.state.transcript == "near_meeting_16k|True|" + before && engine.state.refinedText == "有前文")
+
+        usage.clear()
+        resetForTalk(asr: "cut3", llm: nil)   // 約 2 秒時斷線
+        await wait(1.5)
+        await press(until: 3.5)
+        tapMic()
+        await finished()
+        let bytes = Int(engine.state.transcript.dropFirst(2).prefix { $0.isNumber }) ?? 0
+        checkEngine("鍵盤直接錄音，斷線後補送完整", engine.state.transcript.hasPrefix("補送") && bytes > 3 * 32000)
+        note("斷線看得出是連線問題", RecordingLog.all.first?.kind == .connection)
+        let cut = usage.report(nil)
+        checkUsage("斷線補送照實算兩次、句子一句", lines(.asr, in: cut).first?.calls == 2 && cut.sentences == 1, cut)
+
+        await talk()
+        tapMic()
+        await wait(0.1)
+        tapMic()   // 上一句還在收尾，這一下不會開始新的
+        check("收尾中再按不會又開麥克風", !engine.isRecording && orb?.mode == .processing)
+        await finished()
+    }
+
+    private func directLeavingTests() async {
+        let center = NotificationCenter.default
+        await talk()
+        await checkLeft("直接錄音：收起鍵盤就停", within: 0.5) { self.field.resignFirstResponder() }
+        note("鍵盤收起來後收音頁面也拿掉", microphone.webView == nil)
+        await talk()
+        await checkLeft("直接錄音：換到別的輸入法就停", within: 0.5) {
+            self.field.usesKeyboard = false
+            self.field.reloadInputViews()
+        }
+        await talk()
+        await checkLeft("直接錄音：換到另一個輸入框就停", within: 0.6) { self.other.becomeFirstResponder() }
+        await talk()
+        await checkLeft("直接錄音：換成別的對話就停", within: 2, field: "別的對話的草稿") { self.field.text = "別的對話的草稿" }
+        await talk()
+        await checkLeft("直接錄音：換 App、回主畫面、鎖定就停", within: 0.5) {
+            center.post(name: .NSExtensionHostDidEnterBackground, object: nil)
+        }
+        center.post(name: .NSExtensionHostWillEnterForeground, object: nil)
+        await wait(1)
+
+        engine.silenceLimit = 2
+        await talk()
+        await checkLeft("直接錄音：一直沒有新的字就結束", within: 2.6, field: before + full,
+                        notice: "太久沒說話，已結束並存進歷史") {}
+        engine.silenceLimit = 60
+
+        await talk()
+        await checkLeft("直接錄音：來電或麥克風被拿走就停", within: 0.5) { self.page("end(mic, 'interrupted')") }
+        note("看得出是收音問題", RecordingLog.all.first?.kind == .capture && RecordingLog.all.first?.detail == "interrupted")
+
+        await talk()
+        // 假裝鍵盤不再回覆，也收不到頁面的通知：只能靠頁面自己關
+        page("mic.session = -1; Object.defineProperty(mic, 'answered', { get: () => -1e9, set() {} })")
+        await wait(1.2)
+        note("鍵盤沒有回應時，頁面自己關掉麥克風", !microphone.isCapturing && engine.isRecording)
+        for _ in 0..<50 where engine.isRecording { await wait(0.1) }
+        await finished()
+        check("一直沒有聲音進來就結束，內容進歷史",
+              !engine.isRecording && SharedStore.loadHistory().map(\.transcript) == [full] && RecordingLog.all.first?.detail == "no-audio")
+    }
+
+    private func directFailureTests() async {
+        let main = RecordingEngine.shared
+        resetForTalk(asr: "tail", llm: nil)
+        await reopen()
+        page("navigator.mediaDevices.getUserMedia = () => new Promise(() => {})")
+        await wait(0.3)
+        tapMic()
+        await wait(0.5)
+        check("開麥克風時有說明", panel?.screen == .processing("正在開麥克風"))
+        tapMic()
+        await wait(0.5)
+        check("還沒開好就再按一下是取消", panel?.screen == .idle("點一下開始說話") && !engine.isRecording)
+        tapMic()
+        await wait(WebMicrophone.openLimit + 0.5)
+        check("麥克風一直開不了就請使用者開待命",
+              panel?.screen == .needsStandby("鍵盤收不到聲音，請開啟待命") && field.text == before && !microphone.isCapturing)
+        note("看得出是等太久", RecordingLog.all.first?.kind == .capture && RecordingLog.all.first?.detail == "timeout")
+
+        await reopen()
+        check("下次打開鍵盤會再試一次", panel?.screen == .idle("點一下開始說話"))
+        page("navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('', 'NotAllowedError'))")
+        await wait(0.3)
+        tapMic()
+        await wait(1)
+        check("WebKit 不給麥克風就請使用者開待命", panel?.screen == .needsStandby("鍵盤收不到聲音，請開啟待命"))
+
+        main.setStandby(true)
+        await wait(0.8)
+        check("開了待命就能用", panel?.screen == .idle("點一下開始說話"))
+        tapMic()
+        for _ in 0..<30 where !main.isRecording { await wait(0.1) }
+        await wait(0.5)
+        note("待命開著就只由主 App 錄，鍵盤不收音", main.isRecording && !engine.isRecording && !microphone.isCapturing)
+        tapMic()
+        await wait(3)
+        await reopen()
+        note("待命開著就不載入收音頁面", microphone.webView == nil)
+        main.setStandby(false)
+    }
+
+    private func draftTests() {
+        SharedStore.clearHistory()
+        RecordingLog.clear()
+        _ = SharedStore.takeNotice()
+        let now = ProcessInfo.processInfo.systemUptime
+        SharedStore.save(.init(id: "a", text: head, recording: true, pid: 1, at: now))
+        SharedStore.recoverDrafts()
+        note("別的鍵盤還在錄，不去動它", SharedStore.loadHistory().isEmpty)
+        SharedStore.save(.init(id: "a", text: head, recording: true, pid: 1, at: now - 10))
+        SharedStore.save(.init(id: "b", text: "", recording: false, pid: 1, at: now - 10))
+        SharedStore.recoverDrafts()
+        SharedStore.recoverDrafts()
+        note("鍵盤被關掉，已辨識的字救進歷史一次，並記下是被系統關掉",
+             SharedStore.loadHistory().map(\.transcript) == [head] && RecordingLog.all.map(\.kind) == [.closed])
+        SharedStore.appendHistory(id: "a", transcript: full, refined: full)
+        note("其實只是被暫停、後來收完，換成完整版而不是多一筆", SharedStore.loadHistory().map(\.transcript) == [full])
+        let saved = Shared.defaults.data(forKey: "recordingLogs") ?? Data()
+        note("錄音紀錄裡沒有說話內容", !saved.isEmpty && !String(decoding: saved, as: UTF8.self).contains(head))
     }
 
     private func keyboardGoneTests() async {
@@ -801,7 +1019,7 @@ final class HarnessController: UIViewController {
         note("關掉待命後鍵盤知道", !SharedStore.engineAlive)
     }
 
-    private lazy var engine = RecordingEngine.shared
+    private var engine = RecordingEngine.shared
     private var realClose: () -> Void = {}
     private var opened: [Bool] = []
     private var noiseFails = false

@@ -15,7 +15,7 @@ concurrency:
 jobs:
   simulator:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     env:
       BUNDLE: com.chechangche.voiceinput
     steps:
@@ -42,8 +42,10 @@ jobs:
             CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO | tee -a build.log | grep -E "error:|warning:|BUILD"
           # 只改模擬器這份，讓它能連本機的假伺服器；正式版不放寬
           APP=build/DerivedData/Build/Products/Debug-iphonesimulator/VoiceInput.app
-          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$APP/Info.plist"
-          codesign --force --sign - --preserve-metadata=entitlements "$APP"
+          for bundle in "$APP/PlugIns/VoiceInputKeyboard.appex" "$APP"; do
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$bundle/Info.plist"
+            codesign --force --sign - --preserve-metadata=entitlements "$bundle"
+          done
 
       - name: Capture screens
         run: ./scripts/capture-ui.sh
