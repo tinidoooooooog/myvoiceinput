@@ -238,6 +238,7 @@ class KeyboardViewController: UIInputViewController {
         if let context = fieldContext { SharedStore.saveContext(context) } else { SharedStore.clearContext() }
         DarwinNotify.post(Shared.Notify.startDictation)
         panel.render(.recording(seconds: 0, quiet: false))
+        microphone.unload()   // 待命是後來才開的：收音頁面用不到了
     }
 
     // MARK: 鍵盤直接錄音

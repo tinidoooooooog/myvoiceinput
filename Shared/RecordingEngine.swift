@@ -668,11 +668,11 @@ final class RecordingEngine: NSObject, ObservableObject {
     }
 
     /// 等最後幾個字：正式結果一到就用；太慢時，等即時文字停止變動再往下走。
-    private func settle(_ sid: String) {
+    /// waited 用次數累計，不看時鐘：行程被系統暫停過的話，結果可能已經在路上，醒來不能馬上重送一次。
+    private func settle(_ sid: String, waited: Double = 0) {
         guard sessionID == sid, !retrying, state.phase == .finalizing else { return }
         let now = Date().timeIntervalSince1970
         let quiet = now - max(state.stopAt, lastPartialAt)
-        let waited = now - state.stopAt
         let heard = !state.partialText.isEmpty
         if heard, Settings.refineEnabled, quiet >= 0.8 || waited > 4 {
             // 先送去整理省時間，正式結果到了再更正
@@ -681,7 +681,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             // 真的沒說話時伺服器會回空的結果；等到這時候都沒消息是連線卡住，用錄音重送
             asr?.onError?(ASRFailure(kind: .connection, message: "網路太慢，再說一次"))
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.settle(sid) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.settle(sid, waited: waited + 0.1) }
         }
     }
 
@@ -758,8 +758,11 @@ final class RecordingEngine: NSObject, ObservableObject {
             }
             // 中途停頓過的話，剛才可能只先整理到前半段；正式結果還沒到就等一下再收尾，
             // 到了而且比較完整，handleFinal 會取消這次、整段重新整理
+            var waited = Date().timeIntervalSince1970 - stopAt
+            if waited > 8 { waited = 4 }   // 整理期間可能被暫停過，再給正式結果一點時間
             while !Task.isCancelled, !self.asrDone, self.sessionID == sid {
-                if Date().timeIntervalSince1970 - stopAt > 8 { self.confirmTail() }
+                waited += 0.05
+                if waited > 8 { self.confirmTail() }
                 try? await Task.sleep(for: .milliseconds(50))
             }
             guard !Task.isCancelled else { return }
