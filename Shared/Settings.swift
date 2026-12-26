@@ -24,6 +24,7 @@ enum Settings {
     }
 
     static let defaultASRModel = "qwen-audio-3.1-asr-flash-message"
+    static let defaultLLMModel = "qwen3.8-flash"
     /// 舊的預設。新模型被拒絕時退回這個，參數也用最基本的。
     static let legacyASRModel = "qwen-audio-3.1-asr-flash-streaming"
 
@@ -66,7 +67,7 @@ enum Settings {
         }
     }
     static var llmModel: String {
-        get { d.string(forKey: "llmModel") ?? "qwen3.8-flash" }
+        get { d.string(forKey: "llmModel") ?? defaultLLMModel }
         set { d.set(newValue, forKey: "llmModel") }
     }
     static var systemPrompt: String {
@@ -86,6 +87,12 @@ enum Settings {
     static var noiseReduction: Bool {
         get { d.bool(forKey: "noiseReduction") }
         set { d.set(newValue, forKey: "noiseReduction") }
+    }
+    /// 1 美元換多少新台幣。固定值，使用者可以改；不連外抓即時匯率
+    static let defaultUSDToTWD = 33.0
+    static var usdToTWD: Double {
+        get { d.object(forKey: "usdToTWD") as? Double ?? defaultUSDToTWD }
+        set { d.set(newValue, forKey: "usdToTWD") }
     }
     /// ASR 與 LLM 共用同一把 DashScope key（預設開）
     static var sharedKey: Bool {

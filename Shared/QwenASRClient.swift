@@ -61,9 +61,32 @@ final class QwenASRClient: NSObject {
     private var completed = false               // 已收到結束或失敗，之後的斷線不算錯誤
     private let queue = DispatchQueue(label: "voiceinput.asr")
 
+    private let region = Settings.region
+    private var usage: [String: Any] = [:]      // 伺服器給的是這次任務的累計，只留最新一筆，不能相加
+    private var sentBytes = 0
+    private var usageSaved = false
+
     init(_ request: ASRRequest) { self.request = request }
 
-    deinit { session?.invalidateAndCancel() }
+    deinit {
+        saveUsage(finished: false)   // 沒等到結束就被換掉的連線，聲音已經送出去了
+        session?.invalidateAndCancel()
+    }
+
+    /// 每條連線記一筆。正常結束用伺服器的數字；中途斷掉或沒給用量就依送出的聲音估算。
+    private func saveUsage(finished: Bool) {
+        guard started, sentBytes > 0 || finished, !usageSaved else { return }
+        usageSaved = true
+        var used = ModelUsage(input: usage["input_tokens"] as? Int ?? 0, output: usage["output_tokens"] as? Int ?? 0)
+        if !finished || usage["input_tokens"] == nil {
+            let seconds = Double(sentBytes) / 32000
+            let context = request.input.isEmpty ? 0 : ModelUsage.tokens(in: request.context)
+            used.input = max(used.input, Int((seconds * ModelUsage.tokensPerSecond).rounded(.up)) + context)
+            used.output = max(used.output, ModelUsage.tokens(in: finalSentences.joined() + currentPartial))
+            used.estimated = true
+        }
+        UsageStore.shared.add(id: taskID, kind: .asr, model: request.model, region: region, usage: used)
+    }
 
     func start() { queue.async { self.open() } }
 
@@ -119,6 +142,7 @@ final class QwenASRClient: NSObject {
 
     private func send(_ data: Data) {
         guard started else { pendingAudio.append(data); return }
+        sentBytes += data.count
         task?.send(.data(data)) { [weak self] err in
             if let err { self?.fail("送音訊失敗：\(err.localizedDescription)") }
         }
@@ -136,6 +160,7 @@ final class QwenASRClient: NSObject {
 
     private func close() {
         completed = true
+        saveUsage(finished: false)
         task?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
         task = nil
@@ -145,6 +170,7 @@ final class QwenASRClient: NSObject {
     private func fail(_ message: String, _ kind: ASRFailure.Kind = .connection) {
         guard !completed else { return }
         completed = true
+        saveUsage(finished: false)
         let status = (task?.response as? HTTPURLResponse)?.statusCode
         if status == 401 || status == 403 {
             onError?(ASRFailure(kind: .unauthorized, message: "API Key 不能用，請檢查"))
@@ -173,6 +199,9 @@ final class QwenASRClient: NSObject {
               let header = obj["header"] as? [String: Any],
               let event = header["event"] as? String else { return }
         let payload = obj["payload"] as? [String: Any] ?? [:]
+        // 官方文件：以 payload.usage 為準，output 裡那份是同一個數字，不能再加一次
+        if let latest = payload["usage"] as? [String: Any]
+            ?? (payload["output"] as? [String: Any])?["usage"] as? [String: Any] { usage = latest }
 
         switch event {
         case "task-started":
@@ -205,6 +234,7 @@ final class QwenASRClient: NSObject {
             var full = finalSentences.joined()
             if !currentPartial.isEmpty { full += currentPartial }
             completed = true
+            saveUsage(finished: true)
             onFinal?(full)
             close()
 

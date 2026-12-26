@@ -36,15 +36,19 @@ enum RefineClient {
         }
         userContent += "【逐字稿】\n\(transcript)"
 
+        let model = Settings.llmModel
+        let region = Settings.region
+        let rules = Settings.systemPrompt.isEmpty ? systemPrompt : Settings.systemPrompt
         let body: [String: Any] = [
-            "model": Settings.llmModel,
+            "model": model,
             "stream": true,
+            "stream_options": ["include_usage": true],   // 不開就不會回傳用量
             "temperature": 0.1,
             "enable_thinking": false,
             // 整理版不會比逐字稿長多少；中文約一字一到兩個 token，留足空間
             "max_tokens": min(max(1024, transcript.count * 2 + 512), 8192),
             "messages": [
-                ["role": "system", "content": Settings.systemPrompt.isEmpty ? systemPrompt : Settings.systemPrompt],
+                ["role": "system", "content": rules],
                 ["role": "user", "content": userContent],
             ],
         ]
@@ -56,7 +60,26 @@ enum RefineClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         req.timeoutInterval = 30
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        var full = ""
+        var usage: ModelUsage?
+        var reached = false   // 伺服器收下了才可能計費
+        defer {
+            if reached {
+                UsageStore.shared.add(id: UUID().uuidString, kind: .refine, model: model, region: region,
+                                      usage: usage ?? ModelUsage(input: ModelUsage.tokens(in: rules + userContent),
+                                                                 output: ModelUsage.tokens(in: full), estimated: true))
+            }
+        }
+
+        let bytes: URLSession.AsyncBytes, response: URLResponse
+        do {
+            (bytes, response) = try await URLSession.shared.bytes(for: req)
+        } catch {
+            // 送出後才取消或逾時，伺服器可能已經開始算；根本沒連上的不記
+            let code = (error as? URLError)?.code
+            reached = error is CancellationError || code == .cancelled || code == .timedOut
+            throw error
+        }
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             var errText = ""
             for try await line in bytes.lines { errText += line }
@@ -64,15 +87,22 @@ enum RefineClient {
                 userInfo: [NSLocalizedDescriptionKey: "LLM HTTP \(http.statusCode)：\(errText.prefix(200))"])
         }
 
-        var full = ""
+        reached = true
+
         var finishReason: String?
         for try await line in bytes.lines {
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { break }
             guard let data = payload.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]] else { continue }
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            // 用量在最後一段，那一段的 choices 是空的
+            if let u = obj["usage"] as? [String: Any], let input = u["prompt_tokens"] as? Int {
+                let details = u["prompt_tokens_details"] as? [String: Any]
+                usage = ModelUsage(input: input, cached: details?["cached_tokens"] as? Int ?? 0,
+                                   output: u["completion_tokens"] as? Int ?? 0)
+            }
+            guard let choices = obj["choices"] as? [[String: Any]] else { continue }
             if let reason = choices.first?["finish_reason"] as? String { finishReason = reason }
             guard let delta = choices.first?["delta"] as? [String: Any],
                   let content = delta["content"] as? String else { continue }

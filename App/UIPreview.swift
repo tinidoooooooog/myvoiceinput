@@ -26,9 +26,31 @@ struct UIPreview: View {
         case "app-listening": NavigationStack {
             Form { ListeningSettings(draft: .constant(SettingsDraft())) }.navigationTitle("設定")
         }
+        case "app-usage": usage([.summary, .details, .notes])
+        case "app-usage-details": usage([.details])
+        case "app-usage-notes": usage([.notes])
         case "app-guide": KeyboardGuide()
         default: KeyboardStage(name: name)
         }
+    }
+
+    private func usage(_ parts: [UsageView.Part]) -> some View {
+        NavigationStack { UsageView(parts: parts) }.tint(.ink).environmentObject(RecordingEngine.shared)
+    }
+
+    private static func seedUsage() {
+        let store = UsageStore.shared, now = Date()
+        store.clear()
+        for i in 0..<45 {
+            // 往前排到上個月；每 15 句有一次退回舊模型、沒有回傳用量
+            let at = now.addingTimeInterval(-Double(i) * 64800), retried = i % 15 == 7
+            store.addSentence(id: "s\(i)", seconds: 110, heard: true, at: at)
+            store.add(id: "a\(i)", kind: .asr, model: retried ? Settings.legacyASRModel : Settings.defaultASRModel, region: .singapore,
+                      usage: ModelUsage(input: 1600, output: 380, estimated: retried), at: at)
+            store.add(id: "r\(i)", kind: .refine, model: Settings.defaultLLMModel, region: .singapore,
+                      usage: ModelUsage(input: 1400, output: 360), at: at)
+        }
+        store.add(id: "other", kind: .refine, model: "my-own-model", region: .singapore, usage: ModelUsage(input: 700, output: 30), at: now)
     }
 
     /// 像說話的音量：一字一頓，中間有停頓。
@@ -45,6 +67,7 @@ struct UIPreview: View {
         Shared.defaults.set(!first, forKey: Shared.Key.keyboardReady)
         SharedStore.vocabulary = ["免拍字", "信義區", "Typeless", "百煉"]
         SharedStore.clearHistory()
+        if name.hasPrefix("app-usage") || name == "app-settings" { seedUsage() }
         for item in [("報價單改成三百，三百五十元今天寄出", "報價單改成350元，今天寄出"),
                      ("呃我晚點到你們先點餐", "我晚點到，你們先點餐"), (raw, refined)] {
             SharedStore.appendHistory(transcript: item.0, refined: item.1)

@@ -176,6 +176,7 @@ final class HarnessController: UIViewController {
         engine.openMicrophone = { [unowned self] in self.opened.append($0); return $0 && self.noiseFails ? "假的失敗" : nil }
         engine.closeMicrophone = {}
         settingsTests()
+        usageStoreTests()
         audioTests()
         Settings.testServer = "127.0.0.1:8765"
         Settings.asrKey = "test-key"
@@ -190,6 +191,7 @@ final class HarnessController: UIViewController {
         await recognitionTests()
         await contextTests()
         await noiseTests()
+        await usageTests()
         Settings.asrModel = Settings.defaultASRModel
 
         await speak(asr: "tail", llm: "echo")
@@ -209,9 +211,13 @@ final class HarnessController: UIViewController {
         checkEngine("整理被截斷時保留完整逐字稿",
                     engine.state.transcript == "明天下午三點開會記得帶電腦" && engine.state.refinedText.isEmpty)
 
+        usage.clear()
         await speak(asr: "drop", llm: "echo")
         await until { $0.phase == .refined }
         checkEngine("斷線後用錄音重送", engine.state.refinedText == "整理：重送成功")
+        let resent = usage.report(nil)
+        checkUsage("斷線重送：兩次辨識都記，句子只算一句",
+                   lines(.asr, in: resent).first?.calls == 2 && resent.sentences == 1, resent)
 
         await speak(asr: "late", llm: "echo")
         await until { $0.phase == .refined || $0.phase == .error }
@@ -292,6 +298,7 @@ final class HarnessController: UIViewController {
         await until { $0.phase == .refined }
         checkEngine("中途停頓，最後一句不會漏", engine.state.refinedText == "整理：第一句，第二句")
 
+        usage.clear()
         await speak(asr: "reject", llm: nil) {
             self.checkEngine("新模型被拒絕時不打斷錄音", self.engine.isRecording && self.engine.state.phase == .recording)
         }
@@ -299,6 +306,10 @@ final class HarnessController: UIViewController {
         checkEngine("新模型被拒絕就退回舊模型，錄音完整",
                     ["退回streaming169600|None|False|", "退回streaming160000|None|False|"].contains(engine.state.transcript)
                     && engine.state.usedFallback)
+        let fellBack = usage.report(nil)
+        checkUsage("退回舊模型的那次算舊模型的錢，被拒絕的不算",
+                   fellBack.lines.map(\.model) == [Settings.legacyASRModel] && fellBack.lines[0].calls == 1
+                   && close(fellBack.usd, asrCost), fellBack)
 
         await speak(asr: "down", llm: nil)
         await until { $0.phase == .transcript || $0.phase == .error }
@@ -345,6 +356,119 @@ final class HarnessController: UIViewController {
         checkEngine("整理版重複前文就留逐字稿",
                     engine.state.phase == .transcript && engine.state.refinedText.isEmpty
                     && engine.state.transcript == "明天下午三點開會記得帶電腦" && engine.state.errorMessage.contains("前文"))
+    }
+
+    // MARK: - 用量與費用
+
+    private let usage = UsageStore.shared
+    /// 假伺服器回的累計用量：辨識輸入 60、輸出 12；整理輸入 1000（其中 200 命中快取）、輸出 50。新加坡單價
+    private let asrCost = (60 * 0.93 + 12 * 0.70) / 1_000_000
+    private let refineCost = (800 * 0.15 + 200 * 0.016 + 50 * 0.47) / 1_000_000
+
+    private func close(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-12 }
+    private func lines(_ kind: UsageStore.Kind, in report: UsageStore.Report) -> [UsageStore.Line] {
+        report.lines.filter { $0.kind == kind }
+    }
+    private func checkUsage(_ name: String, _ ok: Bool, _ report: UsageStore.Report) {
+        results.append("\(ok ? "ok  " : "FAIL") \(name)\(ok ? "" : "｜\(report)")")
+    }
+
+    private func usageStoreTests() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite")
+        let store = UsageStore(file: file), other = UsageStore(file: file)
+        let taipei = TimeZone(identifier: "Asia/Taipei")!, utc = TimeZone(identifier: "UTC")!
+        func at(_ text: String) -> Date { ISO8601DateFormatter().date(from: text)! }
+        func add(_ date: String) {
+            store.add(id: date, kind: .refine, model: Settings.defaultLLMModel, region: .singapore,
+                      usage: ModelUsage(input: 1000), at: at(date))
+        }
+        ["2026-11-30T23:59:00+08:00", "2026-12-01T00:01:00+08:00", "2026-12-25T23:59:00+08:00", "2026-12-26T00:01:00+08:00"].forEach(add)
+        let now = at("2026-12-26T12:00:00+08:00")
+        func calls(_ component: Calendar.Component?, _ zone: TimeZone) -> Int {
+            store.report(component, now: now, timeZone: zone).lines.first?.calls ?? 0
+        }
+        // 台北 12/1 00:01 是 UTC 的 11/30，12/26 00:01 是 UTC 的 12/25
+        let inTaipei: [Int] = [calls(.day, taipei), calls(.month, taipei), calls(nil, taipei)]
+        let inUTC: [Int] = [calls(.day, utc), calls(.month, utc), calls(nil, utc)]
+        note("跨日跨月照手機時區算", inTaipei == [1, 3, 4] && inUTC == [0, 2, 4])
+
+        store.clear()
+        store.add(id: "x", kind: .refine, model: "my-model", region: .singapore, usage: ModelUsage(input: 70, output: 9))
+        store.add(id: "y", kind: .asr, model: Settings.defaultASRModel, region: .beijing, usage: ModelUsage(input: 1_000_000))
+        let mixed = store.report(.day)
+        let unknown = mixed.lines.first { $0.model == "my-model" }
+        let unknownCounts: [Int?] = [unknown?.unpriced, unknown?.input, unknown?.output]
+        note("不認得的模型沒有單價，但記下用量", unknownCounts == [1, 70, 9] && unknown?.usd == 0)
+        note("北京用北京的單價", close(mixed.usd, 0.848))
+
+        store.clear()
+        DispatchQueue.concurrentPerform(iterations: 200) { i in
+            // 兩條連線各自寫同一個檔案，等於兩個行程同時寫；每筆都寫兩次
+            for target in [store, other] {
+                target.add(id: "\(i)", kind: .refine, model: Settings.defaultLLMModel, region: .singapore, usage: ModelUsage(input: 10))
+            }
+        }
+        _ = other.report(nil)   // 等另一條也寫完
+        let busy = store.report(nil).lines.first
+        note("兩邊同時寫，不漏算也不重複算", busy?.calls == 200 && busy?.input == 2000)
+
+        let old = Settings.usdToTWD
+        Settings.usdToTWD = 30
+        let before = Money.twd(2)
+        Settings.usdToTWD = 32.5
+        let shown: [String] = [before, Money.twd(2), Money.usd(2), Money.twd(0), Money.twd(0.0001)]
+        note("改匯率後台幣跟著換算，美元不變", shown == ["NT$60.00", "NT$65.00", "US$2.0000", "NT$0.00", "不到 NT$0.01"])
+        Settings.usdToTWD = old
+    }
+
+    private func usageTests() async {
+        usage.clear()
+        SharedStore.clearHistory()
+        Settings.asrModel = Settings.defaultASRModel
+        Settings.llmModel = Settings.defaultLLMModel
+        Settings.refineEnabled = true
+        engine.startSession()
+        await feedAndStop()
+        let actual = usage.report(.day)
+        let asr = lines(.asr, in: actual).first, refine = lines(.refine, in: actual).first
+        let counts: [Int] = [actual.lines.count, actual.estimated, actual.sentences]
+        let refined: [Int?] = [refine?.input, refine?.cached, refine?.output]
+        let priced = close(actual.usd(.refine), refineCost) && close(actual.usd, asrCost + refineCost)
+        checkUsage("記下阿里雲回傳的實際用量和費用",
+                   counts == [2, 0, 1] && refined == [1000, 200, 50] && priced && abs(actual.seconds - 5) < 0.01, actual)
+        let heard: [Int?] = [asr?.input, asr?.output]
+        checkUsage("辨識用量是累計，不重複加", heard == [60, 12] && close(actual.usd(.asr), asrCost), actual)
+
+        SharedStore.clearHistory()
+        checkUsage("清除歷史不影響費用統計", SharedStore.loadHistory().isEmpty && close(usage.report(nil).usd, actual.usd), usage.report(nil))
+        SharedStore.appendHistory(transcript: "一句", refined: "一句")
+        usage.clear()
+        checkUsage("清除統計不影響歷史", usage.report(nil).lines.isEmpty && usage.firstDate == nil && SharedStore.loadHistory().count == 1,
+                   usage.report(nil))
+
+        use(asr: "count", llm: "echo")
+        engine.startSession()
+        await feedAndStop()
+        let guessed = usage.report(nil)
+        // 送出 169600 位元組是 5.3 秒，每秒 12.5 個 token，進位成 67
+        let guessedInput = lines(.asr, in: guessed).first?.input
+        let guessedRefine = lines(.refine, in: guessed).first
+        checkUsage("沒回傳用量就估算並標示",
+                   guessed.estimated == 2 && guessedInput == 67
+                   && (guessedRefine?.input ?? 0) > 200 && (guessedRefine?.output ?? 0) > 0, guessed)
+
+        usage.clear()
+        Settings.llmModel = "slow"
+        let cancelled = Task { try await RefineClient.refine(transcript: "一二三", context: nil, vocabulary: []) { _ in } }
+        await wait(1)
+        cancelled.cancel()
+        _ = try? await cancelled.value
+        let half = usage.report(nil)
+        checkUsage("整理到一半取消也記一筆估算", half.lines.first?.calls == 1 && half.estimated == 1, half)
+
+        let saved = (try? Data(contentsOf: UsageStore.defaultFile)) ?? Data()
+        checkUsage("統計檔裡沒有說話內容", !saved.isEmpty && saved.range(of: Data("收到169600".utf8)) == nil
+                   && saved.range(of: Data("一二三".utf8)) == nil, half)
     }
 
     private func noiseTests() async {

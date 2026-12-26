@@ -18,11 +18,12 @@ async def asr(request):
     await ws.prepare(request)
     model, started, received, live, summary = "", False, 0, False, ""
 
-    async def event(name, output=None, **header):
-        await ws.send_json({"header": {"event": name, **header}, "payload": {"output": output or {}}})
+    async def event(name, output=None, usage=None, **header):
+        payload = {"output": output or {}} | ({"usage": usage} if usage else {})
+        await ws.send_json({"header": {"event": name, **header}, "payload": payload})
 
-    async def text(value, end=False):
-        await event("result-generated", {"sentence": {"text": value, "sentence_end": end}})
+    async def text(value, end=False, usage=None):
+        await event("result-generated", {"sentence": {"text": value, "sentence_end": end}}, usage)
 
     async for msg in ws:
         if msg.type == web.WSMsgType.BINARY:
@@ -81,8 +82,10 @@ async def asr(request):
                 continue
             final = {"count": f"收到{received}", "params": summary, "cut": f"補送{received}|{summary}",
                      "fallback": f"退回{name[-9:]}{received}|{summary}", "drop": "重送成功", "hang": "重送成功"}.get(model, HEAD + "開會記得帶電腦")
-            await text(final, end=True)
-            await event("task-finished")
+            # 用量是這次任務的累計：中間先回一部分，結束時回全部。其他模型不回，讓客戶端估算
+            counted = model == "fallback"
+            await text(final, end=True, usage={"duration": 2, "input_tokens": 20, "output_tokens": 5} if counted else None)
+            await event("task-finished", usage={"duration": 5, "input_tokens": 60, "output_tokens": 12} if counted else None)
     return ws
 
 
@@ -104,7 +107,10 @@ async def chat(request):
     response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
     await response.prepare(request)
     for choice in ({"delta": {"content": answer}, "finish_reason": None}, {"delta": {}, "finish_reason": reason}):
-        await response.write(f"data: {json.dumps({'choices': [choice]})}\n\n".encode())
+        await response.write(f"data: {json.dumps({'choices': [choice], 'usage': None})}\n\n".encode())
+    if model == "qwen3.8-flash" and body.get("stream_options", {}).get("include_usage"):
+        usage = {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 200}}
+        await response.write(f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n".encode())
     await response.write(b"data: [DONE]\n\n")
     return response
 

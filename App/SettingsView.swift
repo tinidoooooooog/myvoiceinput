@@ -42,6 +42,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section { UsageLink() }
                 Section {
                     SecureField("API Key", text: $draft.asrKey)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()

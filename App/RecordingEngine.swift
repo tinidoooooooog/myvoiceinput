@@ -481,6 +481,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             sink = nil
             collecting = false
         }
+        countSentence(heard: false)
         var s = state
         s.phase = .finalizing
         s.stopAt = Date().timeIntervalSince1970
@@ -517,6 +518,12 @@ final class RecordingEngine: NSObject, ObservableObject {
         }
     }
 
+    /// 費用統計的句數和錄音長度。同一句寫兩次只算一次，聽到內容才算一句。
+    private func countSentence(heard: Bool) {
+        let seconds = Double(audioQueue.sync { retainedPCM.count }) / 32000
+        UsageStore.shared.addSentence(id: sessionID, seconds: seconds, heard: heard)
+    }
+
     /// 逐字稿預設繁體：簡轉繁（不改用語，用語交給整理模型）
     private static func normalized(_ text: String) -> String {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -550,6 +557,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         s.transcriptAt = Date().timeIntervalSince1970
         s.phase = .transcript
         publish(s)
+        countSentence(heard: true)
         if Shared.defaults.bool(forKey: Shared.Key.clipboardMode) { UIPasteboard.general.string = text }
 
         guard Settings.refineEnabled else {
