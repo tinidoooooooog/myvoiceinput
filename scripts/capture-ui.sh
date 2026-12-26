@@ -50,7 +50,7 @@ for style in light dark; do
   xcrun simctl ui "$UDID" appearance $style
   for name in kb-idle kb-recording kb-standby kb-access kb-problem kb-done \
               app-first app-result app-history app-vocabulary app-settings app-listening app-guide \
-              app-usage app-usage-details app-usage-notes; do
+              app-usage app-usage-models app-usage-rates app-usage-clear; do
     shot "$name" "$style-$name"
   done
   record kb-demo "$style-kb-demo"
@@ -59,5 +59,5 @@ xcrun simctl ui "$UDID" appearance light
 record app-demo light-app-demo
 
 xcrun simctl ui "$UDID" content_size accessibility-extra-large
-for name in kb-idle kb-access app-first app-result app-settings app-listening app-usage app-usage-details app-usage-notes; do shot "$name" "large-$name"; done
+for name in kb-idle kb-access app-first app-result app-settings app-listening app-usage app-usage-details app-usage-models app-usage-rates app-usage-clear; do shot "$name" "large-$name"; done
 xcrun simctl ui "$UDID" content_size large

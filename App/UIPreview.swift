@@ -26,9 +26,11 @@ struct UIPreview: View {
         case "app-listening": NavigationStack {
             Form { ListeningSettings(draft: .constant(SettingsDraft())) }.navigationTitle("設定")
         }
-        case "app-usage": usage([.summary, .details, .notes])
+        case "app-usage": usage(UsageView.Part.allCases)
         case "app-usage-details": usage([.details])
-        case "app-usage-notes": usage([.notes])
+        case "app-usage-models": usage([.models])
+        case "app-usage-rates": usage([.rates])
+        case "app-usage-clear": usage([.clear])
         case "app-guide": KeyboardGuide()
         default: KeyboardStage(name: name)
         }

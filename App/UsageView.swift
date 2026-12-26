@@ -3,9 +3,9 @@ import SwiftUI
 /// 用量與費用。數字來自 UsageStore，金額是 App 自己推算的，不是帳單。
 struct UsageView: View {
     /// 截圖用：長畫面分段拍，一次只放一段。
-    enum Part { case summary, details, notes }
+    enum Part: CaseIterable { case summary, details, models, rates, clear }
     private let parts: [Part]
-    init(parts: [Part] = [.summary, .details, .notes]) { self.parts = parts }
+    init(parts: [Part] = Part.allCases) { self.parts = parts }
 
     enum Period: String, CaseIterable {
         case today = "今天", month = "本月", all = "累計"
@@ -20,6 +20,7 @@ struct UsageView: View {
 
     @EnvironmentObject private var engine: RecordingEngine
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var reports: [Period: UsageStore.Report] = [:]
     @State private var since: Date?
     @State private var period = Period.month
@@ -32,7 +33,9 @@ struct UsageView: View {
         Form {
             if parts.contains(.summary) { summary }
             if parts.contains(.details) { details }
-            if parts.contains(.notes) { notes }
+            if parts.contains(.models) { models }
+            if parts.contains(.rates) { rates }
+            if parts.contains(.clear) { clear }
         }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("用量與費用")
@@ -87,9 +90,9 @@ struct UsageView: View {
 
     // MARK: - 明細
 
-    @ViewBuilder private var details: some View {
+    private var details: some View {
         let shown = report(period)
-        Section("明細") {
+        return Section("明細") {
             Picker("期間", selection: $period) {
                 ForEach(Period.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -99,6 +102,10 @@ struct UsageView: View {
             LabeledContent("說了", value: "\(shown.sentences.formatted()) 句")
             LabeledContent("錄音", value: Self.duration(shown.seconds))
         }
+    }
+
+    @ViewBuilder private var models: some View {
+        let shown = report(period)
         if !shown.lines.isEmpty {
             Section {
                 ForEach(shown.lines) { modelRow($0) }
@@ -138,7 +145,7 @@ struct UsageView: View {
 
     private func amountRow(_ title: String, usd: Double) -> some View {
         LabeledContent(title) {
-            VStack(alignment: .trailing, spacing: 1) {
+            VStack(alignment: typeSize.isAccessibilitySize ? .leading : .trailing, spacing: 1) {
                 Text(Money.twd(usd, rate: rate)).foregroundStyle(Color.primary)
                 Text(Money.usd(usd)).font(.footnote)
             }
@@ -149,11 +156,11 @@ struct UsageView: View {
 
     // MARK: - 匯率、單價、清除
 
-    @ViewBuilder private var notes: some View {
+    @ViewBuilder private var rates: some View {
         Section {
             LabeledContent("1 美元換新台幣") {
                 TextField("匯率", text: $rateText)
-                    .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    .keyboardType(.decimalPad).multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
                     .focused($editingRate)
                     .onChange(of: rateText) { _, new in
                         guard let value = Self.number(new) else { return }
@@ -170,13 +177,13 @@ struct UsageView: View {
         } header: {
             Text("匯率")
         } footer: {
-            Text("固定數字，不是即時匯率。改了以後，上面的台幣金額會一起換算。")
+            Text("固定數字，不是即時匯率，點一下可以改。改了以後，上面的台幣金額會一起換算。")
         }
         Section {
             ForEach(Pricing.table[Settings.region] ?? [], id: \.model) { item in
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.model).font(.subheadline)
-                    Text("輸入 US$\(Self.plain(item.price.input))、輸出 US$\(Self.plain(item.price.output))")
+                    Text("輸入 US$\(Self.price(item.price.input))、輸出 US$\(Self.price(item.price.output))")
                         .font(.footnote).foregroundStyle(.secondary).monospacedDigit()
                 }
                 .padding(.vertical, 2)
@@ -186,6 +193,9 @@ struct UsageView: View {
         } footer: {
             Text("\(Pricing.checkedOn) 查自阿里雲官網。金額不含免費額度、折扣和稅，也不含同一把 API Key 在其他地方的花費。")
         }
+    }
+
+    private var clear: some View {
         Section {
             Button("清除統計", role: .destructive) { confirmsClear = true }
                 .disabled(since == nil)
@@ -205,6 +215,10 @@ struct UsageView: View {
 
     private static func plain(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(0...4)).grouping(.never))
+    }
+
+    private static func price(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(2...3)))
     }
 
     private static func number(_ text: String) -> Double? {
