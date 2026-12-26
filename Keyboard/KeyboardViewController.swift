@@ -3,7 +3,7 @@ import UIKit
 /// 語音輸入鍵盤。鍵盤擴充不能用麥克風：點麥克風時透過 Darwin notification 通知主 App
 ///（背景 audio session 待命中）錄音；逐字稿先插入，整理版回來後換上。
 /// 畫面全部在 KeyboardPanelView，這裡只管文字輸入與狀態同步。
-final class KeyboardViewController: UIInputViewController {
+class KeyboardViewController: UIInputViewController {
     private let panel = KeyboardPanelView()
     private var heightConstraint: NSLayoutConstraint?
 
@@ -85,8 +85,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func hostEnteredBackground() {
-        leave()
         isShowing = false
+        leave()
     }
 
     @objc private func hostReturned() {
@@ -122,8 +122,8 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         pollTimer?.invalidate()
         cancelSettle()
-        leave()
         isShowing = false
+        leave()
     }
 
     /// 離開這個輸入框：錄音中就停，結果只進歷史，不再寫任何字。已經貼進去的字留在原處。

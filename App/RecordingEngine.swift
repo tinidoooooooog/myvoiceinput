@@ -393,6 +393,17 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     // MARK: - 自動結束
 
+    func actionButtonPressed() {
+        if isRecording {
+            endDictation(copies: true)
+        } else if source == .keyboard, ending.finishing, ending.auto == .left {
+            // 鍵盤錄音時按：App 先跳到前景、鍵盤已經收起而停了，這一下是要結束，不是再錄一次
+            ending.copies = true
+        } else {
+            beginDictation(source: .action)
+        }
+    }
+
     private func endAutomatically(_ reason: Ending.Reason) {
         guard isRecording else { return }
         ending.auto = reason

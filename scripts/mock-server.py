@@ -126,7 +126,13 @@ async def received_total(request):
     return web.Response(text=str(total))
 
 
+async def kill_keyboard(request):
+    """模擬系統直接關掉鍵盤行程，沒有任何通知。"""
+    process = await asyncio.create_subprocess_exec("pkill", "-9", "-x", "VoiceInputKeyboard")
+    return web.Response(text=str(await process.wait()))
+
+
 app = web.Application()
 app.add_routes([web.get("/asr", asr), web.post("/v1/chat/completions", chat),
-                web.get("/received", received_total)])
+                web.get("/received", received_total), web.get("/kill-keyboard", kill_keyboard)])
 web.run_app(app, host="127.0.0.1", port=8765, print=None)

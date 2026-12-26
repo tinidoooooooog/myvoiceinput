@@ -11,12 +11,7 @@ struct StartDictationIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        let engine = RecordingEngine.shared
-        if engine.isRecording {
-            engine.endDictation(copies: true)
-        } else {
-            engine.beginDictation(source: .action)
-        }
+        RecordingEngine.shared.actionButtonPressed()
         return .result()
     }
 }

@@ -8,28 +8,6 @@ final class LifecycleUITests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
-    private func received() -> Int {
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/received")!)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let done = expectation(description: "received")
-        var total = -1
-        URLSession.shared.dataTask(with: request) { data, _, _ in
-            total = data.flatMap { Int(String(decoding: $0, as: UTF8.self)) } ?? -1
-            done.fulfill()
-        }.resume()
-        wait(for: [done], timeout: 10)
-        return total
-    }
-
-    private func pause(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
-
-    private func picture(_ name: String) {
-        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        shot.name = name
-        shot.lifetime = .keepAlways
-        add(shot)
-    }
-
     private func launch(_ screen: String = "app-lifecycle") {
         app.launchArguments = ["-uiPreview", screen, "-AppleLanguages", "(zh-Hant-TW)", "-AppleLocale", "zh_TW"]
         app.launch()
@@ -43,23 +21,14 @@ final class LifecycleUITests: XCTestCase {
         assertSending("開始後有送出聲音")
     }
 
-    private func assertSending(_ message: String) {
-        let before = received()
-        pause(1)
-        XCTAssertGreaterThan(received(), before, message)
-    }
+    private func assertSending(_ message: String) { XCTAssertTrue(isSending(), message) }
 
     /// 離開後最多幾秒，聲音不再增加；回到 App 有提示、待命還開著、內容在歷史
     private func assertStopped(_ name: String, returns: Bool = true) {
-        let start = Date()
-        var last = received(), changed = start
-        while -changed.timeIntervalSinceNow < 2, -start.timeIntervalSinceNow < 10 {
-            pause(0.1)
-            let now = received()
-            if now != last { last = now; changed = Date() }
-        }
-        print("LIFECYCLE \(name): 最後一包聲音在離開後 \(String(format: "%.1f", changed.timeIntervalSince(start))) 秒")
-        XCTAssertLessThan(changed.timeIntervalSince(start), 1.5, "\(name)：停得太慢")
+        let seconds = secondsUntilQuiet(), last = received()
+        print("LIFECYCLE \(name): 最後一包聲音在離開後 \(String(format: "%.1f", seconds)) 秒")
+        // 進背景的通知要等離開動畫跑完才來，CI 的模擬器又比手機慢
+        XCTAssertLessThan(seconds, 3, "\(name)：停得太慢")
         if returns { app.activate() }
         XCTAssertTrue(app.staticTexts[notice].waitForExistence(timeout: 5), "\(name)：沒有提示")
         picture(name)
@@ -84,14 +53,12 @@ final class LifecycleUITests: XCTestCase {
 
     func testLock() {
         startInApp()
-        XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton"))
+        lock()
         pause(3)
         let locked = received()
         pause(2)
         XCTAssertEqual(received(), locked, "鎖定螢幕：聲音還在送")
-        XCUIDevice.shared.press(.home)
-        pause(1)
-        springboard.swipeUp()
+        unlock()
         assertStopped("鎖定螢幕")
     }
 
@@ -103,9 +70,7 @@ final class LifecycleUITests: XCTestCase {
 
     func testControlCenter() {
         startInApp()
-        let top = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.005))
-        top.press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.6)))
-        pause(3)
+        openControlCenter()
         picture("控制中心")
         assertSending("拉下控制中心時應該繼續錄")
         XCUIDevice.shared.press(.home)
@@ -120,9 +85,11 @@ final class LifecycleUITests: XCTestCase {
         top.press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.8)))
         pause(3)
         picture("通知中心")
-        let before = received()
-        pause(1.5)
-        print("LIFECYCLE 通知中心: \(received() > before ? "繼續錄" : "停了")，App 狀態 \(app.state.rawValue)")
+        assertSending("拉下通知中心時應該繼續錄")
+        XCUIDevice.shared.press(.home)
+        pause(1)
+        app.activate()
+        XCTAssertTrue(app.buttons["結束錄音"].waitForExistence(timeout: 3), "通知中心：被誤停")
     }
 
     func testSystemAlert() {
@@ -136,46 +103,187 @@ final class LifecycleUITests: XCTestCase {
     }
 }
 
-/// 真的鍵盤擴充，裝在別的 App 的輸入框裡。
+/// 真的鍵盤擴充，裝在別的 App（KeyboardHarness -host）的輸入框裡。
 final class RealKeyboardUITests: XCTestCase {
     private let app = XCUIApplication(bundleIdentifier: "com.chechangche.voiceinput")
     private let host = XCUIApplication(bundleIdentifier: "com.chechangche.voiceinput.harness")
     private let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+    private let head = "明天下午三點"
 
-    override func setUp() { continueAfterFailure = false }
+    private var fieldA: XCUIElement { host.textFields["A"] }
+    private var fieldB: XCUIElement { host.textFields["B"] }
 
-    func testExplore() {
+    private func tapRow(_ text: String) {
+        let match = NSPredicate(format: "label CONTAINS %@ OR identifier == %@", text, text)
+        let row = settings.cells.matching(match).firstMatch
+        for _ in 0..<5 where !(row.exists && row.isHittable) { settings.swipeUp() }
+        if !row.exists { print(settings.debugDescription) }
+        XCTAssertTrue(row.exists, "設定裡找不到 \(text)")
+        row.tap()
+        pause(1.5)
+    }
+
+    private func enableKeyboard() {
         settings.launch()
-        for name in ["General", "Keyboard", "Keyboards", "Add New Keyboard..."] {
-            let row = settings.staticTexts[name].firstMatch
-            for _ in 0..<6 where !(row.exists && row.isHittable) { settings.swipeUp() }
-            print("KEYBOARD row \(name) \(row.exists)")
-            guard row.exists else { print(settings.debugDescription); return XCTFail(name) }
-            row.tap()
-            Thread.sleep(forTimeInterval: 1.5)
-        }
-        print(settings.debugDescription)
-        settings.staticTexts.matching(NSPredicate(format: "label CONTAINS '免拍字'")).firstMatch.tap()
-        Thread.sleep(forTimeInterval: 1.5)
-        settings.staticTexts.matching(NSPredicate(format: "label CONTAINS '免拍字'")).firstMatch.tap()
-        Thread.sleep(forTimeInterval: 1.5)
-        settings.switches.firstMatch.tap()
-        Thread.sleep(forTimeInterval: 1.5)
-        print(settings.debugDescription)
+        ["General", "Keyboard", "KEYBOARDS", "Add New Keyboard", "免拍字"].forEach(tapRow)
+        picture("加入鍵盤")
+        tapRow("免拍字")
+        let access = settings.switches.firstMatch
+        if !access.exists { print(settings.debugDescription) }
+        access.switches.firstMatch.exists ? access.switches.firstMatch.tap() : access.tap()
         let allow = settings.alerts.buttons["Allow"]
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
+        if allow.waitForExistence(timeout: 5) { allow.tap() }
+        pause(1)
+        picture("完整取用")
+    }
 
+    private func showKeyboard() {
+        if !host.buttons["開始說話"].exists { fieldA.tap(); pause(2) }
+        for _ in 0..<4 where !host.buttons["開始說話"].exists {
+            let globe = host.buttons["Next keyboard"].exists ? host.buttons["Next keyboard"] : host.buttons["下一個鍵盤"]
+            guard globe.exists else { break }
+            globe.tap()
+            pause(1.5)
+        }
+    }
+
+    private func value(_ field: XCUIElement) -> String { field.value as? String ?? "" }
+
+    /// 在 A 用真的鍵盤開始說話。回傳開始後 A 裡的字。
+    private func talk() -> String {
+        showKeyboard()
+        if !host.buttons["開始說話"].exists { print(host.debugDescription); picture("沒有鍵盤") }
+        XCTAssertTrue(host.buttons["開始說話"].exists, "鍵盤沒有出現")
+        host.buttons["開始說話"].tap()
+        for _ in 0..<30 where !value(fieldA).hasSuffix(head) { pause(0.2) }
+        let sending = isSending()
+        print("KEYBOARD 開始：A=\(value(fieldA))，送出聲音 \(sending)")
+        XCTAssertTrue(sending)
+        return value(fieldA)
+    }
+
+    private func checkStopped(_ name: String, field expected: String) {
+        let seconds = secondsUntilQuiet()
+        host.activate()
+        pause(1)
+        let ok = seconds < 5 && value(fieldA) == expected && value(fieldB) == "B"
+        print("KEYBOARD \(ok ? "ok" : "FAIL") \(name)：\(String(format: "%.1f", seconds)) 秒後不再送，A=\(value(fieldA))，B=\(value(fieldB))")
+        picture(name)
+        XCTAssertTrue(ok, name)
+    }
+
+    func testRealKeyboard() {
+        continueAfterFailure = false
+        enableKeyboard()
         app.launchArguments = ["-uiPreview", "app-lifecycle"]
         app.launch()
-        app.switches["鍵盤待命"].firstMatch.tap()
-        Thread.sleep(forTimeInterval: 1)
+        app.switches["鍵盤待命"].switches.firstMatch.tap()
+        pause(1)
+        XCTAssertEqual(app.switches["鍵盤待命"].firstMatch.value as? String, "1")
         host.launchArguments = ["-host"]
         host.launch()
-        host.textFields["A"].tap()
-        Thread.sleep(forTimeInterval: 2)
-        print(host.debugDescription)
+        continueAfterFailure = true
+
+        var text = talk()
+        fieldB.tap()
+        checkStopped("換輸入框", field: text)
+
+        fieldA.tap()
+        text = talk()
+        openControlCenter()
+        let sending = isSending()
+        print("KEYBOARD \(sending ? "ok" : "FAIL") 控制中心：繼續錄 \(sending)")
+        XCTAssertTrue(sending, "控制中心：被誤停")
+        XCUIDevice.shared.press(.home)
+        pause(1)
+        host.activate()
+        host.buttons["換對話"].tap()
+        checkStopped("換對話", field: "別的對話")
+
+        text = talk()
+        XCUIDevice.shared.press(.home)
+        checkStopped("回主畫面", field: text)
+
+        text = talk()
+        lock()
+        pause(2)
+        unlock()
+        checkStopped("鎖定螢幕", field: text)
+
+        text = talk()
+        host.buttons["收鍵盤"].tap()
+        checkStopped("收鍵盤", field: text)
+
+        text = talk()
+        print("KEYBOARD 關掉鍵盤行程：\(server("kill-keyboard"))")
+        checkStopped("鍵盤被系統關掉", field: text)
+
+        app.activate()
+        app.tabBars.buttons["歷史"].tap()
+        pause(1)
+        picture("歷史")
+        print("KEYBOARD 歷史 \(app.staticTexts.matching(identifier: "明天下午三點開會記得帶電腦").count) 筆")
+    }
+}
+
+extension XCTestCase {
+    func received() -> Int { Int(server("received")) ?? -1 }
+
+    @discardableResult
+    func server(_ path: String) -> String {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/\(path)")!)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let done = expectation(description: "received")
+        var text = ""
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            text = String(decoding: data ?? Data(), as: UTF8.self)
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 10)
+        return text
+    }
+
+    func pause(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    func picture(_ name: String) {
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
         shot.lifetime = .keepAlways
         add(shot)
+    }
+
+    /// 聲音最後一次增加是在幾秒後；連續 2 秒沒增加才算停，10 秒還沒停就回傳 10
+    func secondsUntilQuiet() -> TimeInterval {
+        let start = Date()
+        var last = received(), changed = start
+        while -changed.timeIntervalSinceNow < 2 {
+            if -start.timeIntervalSinceNow > 10 { return 10 }
+            pause(0.1)
+            let now = received()
+            if now != last { last = now; changed = Date() }
+        }
+        return changed.timeIntervalSince(start)
+    }
+
+    func isSending() -> Bool {
+        let before = received()
+        pause(1)
+        return received() > before
+    }
+
+    func openControlCenter() {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let top = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.005))
+        top.press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.6)))
+        pause(3)
+    }
+
+    func lock() { XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton")) }
+
+    func unlock() {
+        XCUIDevice.shared.press(.home)
+        pause(1)
+        XCUIApplication(bundleIdentifier: "com.apple.springboard").swipeUp()
+        pause(1)
     }
 }

@@ -24,8 +24,13 @@ final class HarnessScene: UIResponder, UIWindowSceneDelegate {
     }
 }
 
+/// 在 App 裡沒有「完整取用」這回事，當作已經打開。
+private final class AllowedKeyboard: KeyboardViewController {
+    override var hasFullAccess: Bool { true }
+}
+
 private final class KeyboardTextView: UITextView {
-    var keyboard = KeyboardViewController()
+    var keyboard: KeyboardViewController = AllowedKeyboard()
     var usesKeyboard = true
     override var inputViewController: UIInputViewController? { usesKeyboard ? keyboard : nil }
 }
@@ -432,6 +437,19 @@ final class HarnessController: UIViewController {
             }
             if source == .action { note("動作按鈕的結果有複製", engine.autoCopied && UIPasteboard.general.string == full) }
         }
+        engine.actionButtonPressed()
+        await wait(0.5)
+        let began = engine.isRecording && engine.source == .action
+        engine.actionButtonPressed()
+        note("動作按鈕再按一次就結束", began && !engine.isRecording)
+        await finished()
+        await talk()
+        field.resignFirstResponder()
+        for _ in 0..<50 where engine.isRecording { await wait(0.02) }
+        engine.actionButtonPressed()
+        note("鍵盤錄音時按動作按鈕是結束，不會又開始錄", !engine.isRecording)
+        await finished()
+
         await talkInApp(.app)
         field.text = before + head
         await checkLeft("切到別的分頁就停", within: 0.3) { self.engine.leftApp() }
@@ -568,9 +586,9 @@ final class HarnessController: UIViewController {
     }
 
     private func recognitionTests() async {
-        await speak(asr: "tail", llm: nil, ready: { !self.engine.state.partialText.isEmpty }) {
+        await speak(asr: "tail", llm: nil, ready: { !self.engine.state.partialText.isEmpty }, beforeStop: {
             self.checkEngine("新模型邊講邊出字", self.engine.state.phase == .recording && !self.engine.state.partialText.isEmpty)
-        }
+        })
         await until { $0.phase == .transcript }
 
         await speak(asr: "pause", llm: "echo")
