@@ -175,7 +175,7 @@ private struct KeyboardStage: View {
         switch name {
         case "kb-standby": screen = .needsStandby
         case "kb-access": screen = .needsFullAccess
-        case "kb-notice": screen = .idle("太久沒說話，已自動結束，內容在歷史紀錄")
+        case "kb-notice": screen = .idle("太久沒說話，已結束並存進歷史")
         case "kb-problem": screen = .problem("沒聽到內容，再說一次")
         case "kb-recording": screen = .recording(seconds: 7, quiet: false)
         case "kb-done":

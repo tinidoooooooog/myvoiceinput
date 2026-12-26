@@ -473,7 +473,7 @@ final class HarnessController: UIViewController {
     private func silenceTests() async {
         engine.silenceLimit = 2
         defer { engine.silenceLimit = 60 }
-        let notice = "太久沒說話，已自動結束，內容在歷史紀錄"
+        let notice = "太久沒說話，已結束並存進歷史"
         await talk()
         // 人還在原本的輸入框，所以照常插入
         await checkLeft("鍵盤：一直沒有新的字就結束", within: 2.6, field: before + full, notice: notice) {}
@@ -487,7 +487,7 @@ final class HarnessController: UIViewController {
         await talkInApp(.app, asr: "quiet")
         await finished()
         note("完全沒聽到內容也會結束，提示照實說",
-             !engine.isRecording && SharedStore.loadHistory().isEmpty && shownNotice == "太久沒說話，已自動結束，沒聽到內容")
+             !engine.isRecording && SharedStore.loadHistory().isEmpty && shownNotice == "太久沒說話，已自動結束")
 
         await talkInApp(.app, asr: "talk")
         await checkStillRecording("一直有新的字就不會結束", seconds: 4)

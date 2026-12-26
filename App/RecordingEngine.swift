@@ -20,7 +20,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         var finishing = false      // 已停止收音，結果還沒存好
         var task = UIBackgroundTaskIdentifier.invalid
     }
-    private enum Outcome { case saved, silent, failed }
+    private enum Outcome: Int { case saved, silent, failed }
 
     @Published var standbyOn = false
     @Published var isRecording = false
@@ -445,19 +445,14 @@ final class RecordingEngine: NSObject, ObservableObject {
     private func close(_ ending: Ending, _ outcome: Outcome) {
         guard ending.finishing else { return }
         ending.finishing = false
-        let lead: String?
+        // 依序是存好了、沒聽到、失敗。大字體的鍵盤一行放得下 16 個字，超過會壓到左上角
+        let texts: [String]
         switch ending.auto {
-        case .left: lead = "已自動結束，"
-        case .silence: lead = "太久沒說話，已自動結束，"
-        case nil: lead = ending.left ? "剛才錄的" : nil
+        case .left: texts = ["已自動結束，內容在歷史紀錄", "已自動結束，沒聽到內容", "已自動結束，沒辨識成功"]
+        case .silence: texts = ["太久沒說話，已結束並存進歷史", "太久沒說話，已自動結束", "太久沒說話已結束，沒辨識成功"]
+        case nil: texts = ending.left ? ["剛才錄的內容在歷史紀錄", "剛才沒聽到內容", "剛才錄的沒辨識成功"] : []
         }
-        if let lead {
-            switch outcome {
-            case .saved: SharedStore.saveNotice(lead + "內容在歷史紀錄")
-            case .silent: SharedStore.saveNotice(lead + "沒聽到內容")
-            case .failed: SharedStore.saveNotice(lead + "沒辨識成功")
-            }
-        }
+        if !texts.isEmpty { SharedStore.saveNotice(texts[outcome.rawValue]) }
         UIApplication.shared.endBackgroundTask(ending.task)
         ending.task = .invalid
     }
