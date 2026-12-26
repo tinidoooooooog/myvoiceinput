@@ -232,6 +232,14 @@ final class RealKeyboardUITests: XCTestCase {
         directRecording()
     }
 
+    /// 重新打開鍵盤，而且 A 只剩短短一句，點下去游標一定在最後
+    private func startOver() {
+        host.buttons["收鍵盤"].tap()
+        host.buttons["換對話"].tap()
+        fieldA.tap()
+        pause(1)
+    }
+
     /// 鍵盤直接錄音：待命關掉、主 App 也關掉，只剩鍵盤自己。
     private func directRecording() {
         app.launch()   // 會清掉上面那幾筆歷史
@@ -240,9 +248,8 @@ final class RealKeyboardUITests: XCTestCase {
         picture("直接錄音-待命關閉")
         app.terminate()
         host.activate()
-        host.buttons["收鍵盤"].tap()
-        fieldA.tap()
-        pause(3)
+        startOver()
+        pause(2)
         picture("直接錄音-還沒按")
         print("KEYBOARD 記憶體，還沒按：\(server("memory"))")
 
@@ -253,6 +260,7 @@ final class RealKeyboardUITests: XCTestCase {
         pause(3)
         checkStopped("直接錄音-按結束", field: text + "開會記得帶電腦")
 
+        startOver()
         text = talk()
         openControlCenter()
         let sending = isSending()
@@ -261,6 +269,7 @@ final class RealKeyboardUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         pause(1)
         host.activate()
+        text = value(fieldA)
         fieldB.tap()
         checkStopped("直接錄音-換輸入框", field: text)
         pause(3)

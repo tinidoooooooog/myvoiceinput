@@ -300,7 +300,10 @@ final class HarnessController: UIViewController {
     /// 用真的鍵盤開始說話，等即時文字出現在輸入框
     private func talk(_ asr: String = "tail", llm: String? = nil, shows text: String? = nil) async {
         resetForTalk(asr: asr, llm: llm)
-        field.usesKeyboard = true
+        if !field.usesKeyboard {
+            field.usesKeyboard = true
+            field.reloadInputViews()
+        }
         field.becomeFirstResponder()
         await wait(1)
         tapMic()
@@ -430,6 +433,15 @@ final class HarnessController: UIViewController {
     /// 直接在收音頁面裡執行，用來製造故障
     private func page(_ script: String) { microphone.webView?.evaluateJavaScript(script + "; 0", completionHandler: nil) }
 
+    private func ask(_ script: String) async -> String {
+        await withCheckedContinuation { done in
+            guard let web = microphone.webView else { return done.resume(returning: "沒有頁面") }
+            web.evaluateJavaScript("String(\(script))") { value, error in
+                done.resume(returning: value as? String ?? "\(String(describing: error))")
+            }
+        }
+    }
+
     /// 按下、等真的開始收音；不看即時文字
     private func press(until seconds: Double) async {
         tapMic()
@@ -467,6 +479,8 @@ final class HarnessController: UIViewController {
         let rate = Double(await received() - sent) / 3
         note("收音沒有掉聲音（每秒 \(Int(rate)) 位元組，應為 32000）", abs(rate - 32000) < 4000)
         let recording = Memory.usedMB
+        let silent = await ask("mic.heard && !mic.usesOutput")
+        note("收音不必接喇叭輸出（\(silent)）", silent == "true")
         tapMic()
         let stop = Date()
         while microphone.isCapturing, -stop.timeIntervalSinceNow < 3 { await wait(0.02) }
@@ -562,9 +576,15 @@ final class HarnessController: UIViewController {
 
         await talk()
         // 假裝鍵盤不再回覆，也收不到頁面的通知：只能靠頁面自己關
-        page("mic.session = -1; Object.defineProperty(mic, 'answered', { get: () => -1e9, set() {} })")
-        await wait(1.2)
-        note("鍵盤沒有回應時，頁面自己關掉麥克風", !microphone.isCapturing && engine.isRecording)
+        page("window.savedTrack = mic.stream.getAudioTracks()[0]; mic.session = -1; Object.defineProperty(mic, 'answered', { get: () => -1e9, set() {} })")
+        let cut = Date()
+        var track = ""
+        while track != "ended", engine.isRecording, -cut.timeIntervalSinceNow < 5 {
+            await wait(0.1)
+            track = await ask("savedTrack.readyState")
+        }
+        note("鍵盤沒有回應時，頁面自己關掉麥克風（\(String(format: "%.1f", -cut.timeIntervalSinceNow)) 秒，\(track)，WebKit 還在收音 \(microphone.isCapturing)）",
+             track == "ended" && engine.isRecording)
         for _ in 0..<50 where engine.isRecording { await wait(0.1) }
         await finished()
         check("一直沒有聲音進來就結束，內容進歷史",
@@ -1019,7 +1039,8 @@ final class HarnessController: UIViewController {
         note("關掉待命後鍵盤知道", !SharedStore.engineAlive)
     }
 
-    private var engine = RecordingEngine.shared
+    // 用到才建立：前半段假扮主 App 時，真的引擎不能也在聽通知
+    private lazy var engine = RecordingEngine.shared
     private var realClose: () -> Void = {}
     private var opened: [Bool] = []
     private var noiseFails = false

@@ -185,13 +185,17 @@ final class WebMicrophone: NSObject {
         native.postMessage({ session, live: m.context.sampleRate });
         m.tap = m.context.createScriptProcessor(2048, 1, 1);
         m.tap.onaudioprocess = event => {
+          m.heard = true;
           const input = event.inputBuffer.getChannelData(0), pcm = new Int16Array(input.length);
           for (let i = 0; i < input.length; i++) pcm[i] = Math.max(-1, Math.min(1, input[i])) * 32767;
           native.postMessage({ session, pcm: btoa(String.fromCharCode(...new Uint8Array(pcm.buffer))) })
             .then(() => { m.answered = performance.now(); }, () => {});
         };
-        // 不寫輸出，所以播出來是無聲；沒接到輸出的話 WebKit 不會跑
-        m.context.createMediaStreamSource(stream).connect(m.tap).connect(m.context.destination);
+        // 節點要有人往下拉才會跑。接到喇叭輸出的話，系統會當成在播音樂、佔用動態島，所以先接分析器；
+        // 半秒內真的沒聲音才改接輸出（我們不寫輸出，播出來是無聲）
+        m.sink = m.context.createAnalyser();
+        m.context.createMediaStreamSource(stream).connect(m.tap).connect(m.sink);
+        setTimeout(() => { if (mic === m && !m.heard) { m.usesOutput = true; m.tap.connect(m.context.destination); } }, 500);
         // 鍵盤被暫停或關掉就不會再回覆
         m.timer = setInterval(() => performance.now() - m.answered > 3000 && end(m, 'keyboard-gone'), 500);
       } catch (error) {
