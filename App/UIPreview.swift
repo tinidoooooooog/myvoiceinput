@@ -22,7 +22,7 @@ struct UIPreview: View {
         case "app-first", "app-result", "app-notice", "app-lifecycle": RootView()
         // 系統提示蓋在 App 上：真的權限詢問
         case "app-lifecycle-alert": RootView().task {
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: .seconds(20))
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
         }
         case "app-demo": RootView().task { await Self.playApp() }

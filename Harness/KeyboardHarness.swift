@@ -323,8 +323,11 @@ final class HarnessController: UIViewController {
     }
 
     private var shownNotice: String? {
-        if case .idle(let text) = panel?.screen, text != "點一下開始說話", text != "已自動結束" { return text }
-        return Shared.defaults.string(forKey: Shared.Key.notice)
+        if let waiting = Shared.defaults.string(forKey: Shared.Key.notice) { return waiting }
+        // 收起來的鍵盤還留著上一次的畫面，不算
+        guard field.isFirstResponder || other.isFirstResponder, case .idle(let text) = panel?.screen,
+              text != "點一下開始說話", text != "已自動結束" else { return nil }
+        return text
     }
 
     /// 離開之後：時間內停、不再送聲音、內容進歷史、待命還在、別的地方沒被寫字、有提示。
@@ -596,9 +599,9 @@ final class HarnessController: UIViewController {
         checkEngine("中途停頓，最後一句不會漏", engine.state.refinedText == "整理：第一句，第二句")
 
         usage.clear()
-        await speak(asr: "reject", llm: nil) {
+        await speak(asr: "reject", llm: nil, beforeStop: {
             self.checkEngine("新模型被拒絕時不打斷錄音", self.engine.isRecording && self.engine.state.phase == .recording)
-        }
+        })
         await until { $0.phase == .transcript || $0.phase == .error }
         checkEngine("新模型被拒絕就退回舊模型，錄音完整",
                     ["退回streaming169600|None|False|", "退回streaming160000|None|False|"].contains(engine.state.transcript)

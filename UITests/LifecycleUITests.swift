@@ -94,7 +94,7 @@ final class LifecycleUITests: XCTestCase {
 
     func testSystemAlert() {
         startInApp("app-lifecycle-alert")
-        XCTAssertTrue(springboard.alerts.firstMatch.waitForExistence(timeout: 12), "系統提示沒出現")
+        XCTAssertTrue(springboard.alerts.firstMatch.waitForExistence(timeout: 30), "系統提示沒出現")
         picture("系統提示")
         pause(1)
         assertSending("系統提示出現時應該繼續錄")
@@ -115,12 +115,20 @@ final class RealKeyboardUITests: XCTestCase {
 
     private func tapRow(_ text: String) {
         let match = NSPredicate(format: "label CONTAINS %@ OR identifier == %@", text, text)
-        let row = settings.cells.matching(match).firstMatch
-        for _ in 0..<5 where !(row.exists && row.isHittable) { settings.swipeUp() }
-        if !row.exists { print(settings.debugDescription) }
-        XCTAssertTrue(row.exists, "設定裡找不到 \(text)")
-        row.tap()
-        pause(1.5)
+        // 各頁有的是 UIKit 的表格，有的是 SwiftUI 的按鈕
+        for _ in 0..<6 {
+            for kind in [settings.cells, settings.buttons, settings.staticTexts] {
+                let row = kind.matching(match).firstMatch
+                if row.exists, row.isHittable {
+                    row.tap()
+                    pause(1.5)
+                    return
+                }
+            }
+            settings.swipeUp()
+        }
+        print(settings.debugDescription)
+        XCTFail("設定裡找不到 \(text)")
     }
 
     private func enableKeyboard() {
