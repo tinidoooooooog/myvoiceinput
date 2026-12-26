@@ -457,14 +457,17 @@ final class HarnessController: UIViewController {
         field.text = before + head
         await checkLeft("切到別的分頁就停", within: 0.3) { self.engine.leftApp() }
 
-        await talkInApp(.app)
-        field.text = before + head
-        await checkLeft("來電時停，掛斷後恢復待命", within: 0.3) {
+        func call() {
             for type in [AVAudioSession.InterruptionType.began, .ended] {
                 center.post(name: AVAudioSession.interruptionNotification, object: nil,
                             userInfo: [AVAudioSessionInterruptionTypeKey: type.rawValue])
             }
         }
+        await talkInApp(.app)
+        field.text = before + head
+        await checkLeft("App 內錄音時來電就停，掛斷後恢復待命", within: 0.3) { call() }
+        await talk()
+        await checkLeft("鍵盤錄音時來電就停，鍵盤還在畫面上也不補字", within: 0.3) { call() }
     }
 
     private func silenceTests() async {

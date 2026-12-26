@@ -55,7 +55,7 @@ ui_tests() {
   return $ok
 }
 LIFECYCLE=0; ui_tests LifecycleUITests || LIFECYCLE=1
-ui_tests RealKeyboardUITests || true
+ui_tests RealKeyboardUITests || LIFECYCLE=1
 grep -q "RESULT PASS" captures/keyboard-results.txt
 [ $LIFECYCLE = 0 ]
 

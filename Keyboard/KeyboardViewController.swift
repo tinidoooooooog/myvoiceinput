@@ -421,6 +421,7 @@ class KeyboardViewController: UIInputViewController {
         if isRecording {
             panel.render(.recording(seconds: Int(now - startedAt), quiet: now - lastHeardAt > 3))
         }
+        if s.left, !activeSessionID.isEmpty, s.sessionID == activeSessionID { return leave() }
         switch place() {
         case .left: leave(); return
         case .unsure: return

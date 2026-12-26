@@ -55,6 +55,8 @@ struct DictationState: Codable {
     /// 實際用來辨識的模型，以及是不是因為原本的沒接通才換的
     var asrModel: String = ""
     var usedFallback: Bool = false
+    /// 主 App 判斷使用者已經離開而停止。鍵盤就算還在畫面上，也不能再寫字
+    var left: Bool = false
     /// 量測：放開按鈕的時間戳（主 App 收到 stop 時）
     var stopAt: TimeInterval = 0
     var transcriptAt: TimeInterval = 0

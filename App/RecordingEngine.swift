@@ -407,6 +407,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private func endAutomatically(_ reason: Ending.Reason) {
         guard isRecording else { return }
         ending.auto = reason
+        state.left = reason == .left
         endDictation()
     }
 

@@ -54,10 +54,9 @@ final class LifecycleUITests: XCTestCase {
     func testLock() {
         startInApp()
         lock()
-        pause(3)
-        let locked = received()
-        pause(2)
-        XCTAssertEqual(received(), locked, "鎖定螢幕：聲音還在送")
+        let seconds = secondsUntilQuiet()
+        print("LIFECYCLE 鎖定後 \(String(format: "%.1f", seconds)) 秒不再送")
+        XCTAssertLessThan(seconds, 3)
         unlock()
         assertStopped("鎖定螢幕")
     }
@@ -170,8 +169,9 @@ final class RealKeyboardUITests: XCTestCase {
         return value(fieldA)
     }
 
-    private func checkStopped(_ name: String, field expected: String) {
+    private func checkStopped(_ name: String, field expected: String, then back: () -> Void = {}) {
         let seconds = secondsUntilQuiet()
+        back()
         host.activate()
         pause(1)
         let ok = seconds < 5 && value(fieldA) == expected && value(fieldB) == "B"
@@ -214,9 +214,7 @@ final class RealKeyboardUITests: XCTestCase {
 
         text = talk()
         lock()
-        pause(2)
-        unlock()
-        checkStopped("鎖定螢幕", field: text)
+        checkStopped("鎖定螢幕", field: text) { unlock() }
 
         text = talk()
         host.buttons["收鍵盤"].tap()
