@@ -4,6 +4,7 @@ options:
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
+  developmentLanguage: zh-Hant
 
 settings:
   base:
@@ -30,6 +31,7 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: 免拍字
+        CFBundleLocalizations: [zh-Hant]
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         NSMicrophoneUsageDescription: 語音輸入需要使用麥克風錄音，音訊串流送往你設定的雲端辨識服務。
@@ -68,6 +70,8 @@ targets:
       path: Keyboard/Info.plist
       properties:
         CFBundleDisplayName: 免拍字鍵盤
+        CFBundleLocalizations: [zh-Hant]
+        NSMicrophoneUsageDescription: 在鍵盤上直接說話時使用麥克風，音訊串流送往你設定的雲端辨識服務。
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -81,3 +85,58 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.keyboard
         TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: true
+
+  # 只給 UI check 用，不屬於 VoiceInput scheme，不會進 TestFlight
+  KeyboardHarness:
+    type: application
+    platform: iOS
+    sources:
+      - Harness
+      - Shared
+      - path: Keyboard/KeyboardViewController.swift
+      - path: Keyboard/WebMicrophone.swift
+      - path: App/AppEngine.swift
+    info:
+      path: Harness/Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: 測試用
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.harness
+
+  # 在模擬器實際操作 App：換 App、鎖定、控制中心。同樣只給 UI check 用
+  LifecycleUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests
+    dependencies:
+      - target: VoiceInput
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: VoiceInput
+
+# 有寫就全部寫明：TestFlight 用的 VoiceInput 不能依賴 Xcode 自動產生
+schemes:
+  VoiceInput:
+    build:
+      targets:
+        VoiceInput: all
+  KeyboardHarness:
+    build:
+      targets:
+        KeyboardHarness: all
+  LifecycleUITests:
+    build:
+      targets:
+        LifecycleUITests: [test]
+    test:
+      targets:
+        - LifecycleUITests

@@ -10,6 +10,8 @@ enum Shared {
     enum Notify {
         static let startDictation = "com.chechangche.voiceinput.start"
         static let stopDictation  = "com.chechangche.voiceinput.stop"
+        /// 鍵盤已經離開那個輸入框：收鍵盤、換輸入法、換 App 或換到別的輸入框
+        static let leaveDictation = "com.chechangche.voiceinput.leave"
         static let stateChanged   = "com.chechangche.voiceinput.state"
     }
 
@@ -18,11 +20,19 @@ enum Shared {
         static let heartbeat     = "engineHeartbeat"      // TimeInterval
         static let vocabulary    = "vocabulary"           // [String]
         static let historyJSON   = "history"
-        static let contextBefore = "contextBefore"
-        static let contextAfter  = "contextAfter"
-        static let hostAppID     = "hostAppID"
-        static let clipboardMode = "clipboardMode"        // 動作按鈕模式：結果進剪貼簿
+        static let inputContext  = "inputContext"         // InputContext，取用一次就刪
+        static let keyboardBeat  = "keyboardBeat"         // 錄音中鍵盤的報到，開機後秒數
+        static let notice        = "notice"               // 下次看到鍵盤或 App 要說的一句話，看過就刪
+        static let drafts        = "keyboardDrafts"       // [Draft]，鍵盤直接錄音還沒存好的句子
+        static let lateRefined   = "lateRefined"          // [[sessionID, 整理版]]
+        static let audioLevel    = "audioLevel"           // 0...1，錄音時的即時音量
+        static let keyboardReady = "keyboardReady"        // 鍵盤曾在完整取用下開啟過
     }
+}
+
+enum RecordingLimit {
+    /// 鍵盤每 0.25 秒報到一次，連續 12 次沒來才算它已經不在，一兩秒的卡頓不會誤停。
+    static let keyboard: TimeInterval = 3
 }
 
 /// 聽寫流程狀態機。主 App 寫、鍵盤讀。
@@ -43,10 +53,27 @@ struct DictationState: Codable {
     var refinedText: String = ""
     var errorMessage: String = ""
     var updatedAt: TimeInterval = 0
+    /// 實際用來辨識的模型，以及是不是因為原本的沒接通才換的
+    var asrModel: String = ""
+    var usedFallback: Bool = false
+    /// 主 App 判斷使用者已經離開而停止。鍵盤就算還在畫面上，也不能再寫字
+    var left: Bool = false
     /// 量測：放開按鈕的時間戳（主 App 收到 stop 時）
     var stopAt: TimeInterval = 0
     var transcriptAt: TimeInterval = 0
     var refinedAt: TimeInterval = 0
+}
+
+/// 開始說話那一刻，游標前後的文字。
+struct InputContext: Codable, Equatable {
+    var before = ""
+    var after = ""
+    var savedAt: TimeInterval = Date().timeIntervalSince1970
+
+    /// 只取游標附近的一小段
+    var clipped: InputContext {
+        InputContext(before: String(before.suffix(500)), after: String(after.prefix(200)), savedAt: savedAt)
+    }
 }
 
 enum SharedStore {
@@ -70,9 +97,31 @@ enum SharedStore {
     static func beat() {
         Shared.defaults.set(Date().timeIntervalSince1970, forKey: Shared.Key.heartbeat)
     }
+    static func stopBeat() {
+        Shared.defaults.removeObject(forKey: Shared.Key.heartbeat)
+    }
     static var engineAlive: Bool {
         let t = Shared.defaults.double(forKey: Shared.Key.heartbeat)
         return Date().timeIntervalSince1970 - t < 5
+    }
+
+    /// 錄音中鍵盤一直更新。用開機後秒數，調整時鐘不會誤判。
+    static var keyboardBeat: TimeInterval {
+        get { Shared.defaults.double(forKey: Shared.Key.keyboardBeat) }
+        set { Shared.defaults.set(newValue, forKey: Shared.Key.keyboardBeat) }
+    }
+
+    // MARK: 自動結束的提示
+    static func saveNotice(_ text: String) { Shared.defaults.set(text, forKey: Shared.Key.notice) }
+    static func takeNotice() -> String? {
+        defer { Shared.defaults.removeObject(forKey: Shared.Key.notice) }
+        return Shared.defaults.string(forKey: Shared.Key.notice)
+    }
+
+    // MARK: 即時音量（主 App 寫、鍵盤的波形讀）
+    static var audioLevel: Float {
+        get { Shared.defaults.float(forKey: Shared.Key.audioLevel) }
+        set { Shared.defaults.set(newValue, forKey: Shared.Key.audioLevel) }
     }
 
     // MARK: 詞彙表
@@ -81,15 +130,69 @@ enum SharedStore {
         set { Shared.defaults.set(newValue, forKey: Shared.Key.vocabulary) }
     }
 
-    // MARK: 上下文（鍵盤寫、主 App 讀）
-    static func saveContext(before: String, after: String, hostAppID: String?) {
-        Shared.defaults.set(String(before.suffix(500)), forKey: Shared.Key.contextBefore)
-        Shared.defaults.set(String(after.prefix(200)), forKey: Shared.Key.contextAfter)
-        Shared.defaults.set(hostAppID ?? "", forKey: Shared.Key.hostAppID)
+    // MARK: 輸入框前文（鍵盤寫、主 App 讀）
+    static func saveContext(_ context: InputContext) {
+        Shared.defaults.set(try? JSONEncoder().encode(context.clipped), forKey: Shared.Key.inputContext)
     }
-    static var contextBefore: String { Shared.defaults.string(forKey: Shared.Key.contextBefore) ?? "" }
-    static var contextAfter: String { Shared.defaults.string(forKey: Shared.Key.contextAfter) ?? "" }
-    static var hostAppID: String { Shared.defaults.string(forKey: Shared.Key.hostAppID) ?? "" }
+    static func clearContext() { Shared.defaults.removeObject(forKey: Shared.Key.inputContext) }
+    /// 取出就刪。只有鍵盤開始的錄音會呼叫；超過 5 秒的是別次留下的，不採用。
+    static func takeContext() -> InputContext? {
+        defer { clearContext() }
+        guard Settings.usesFieldContext,
+              let data = Shared.defaults.data(forKey: Shared.Key.inputContext),
+              let context = try? JSONDecoder().decode(InputContext.self, from: data),
+              abs(Date().timeIntervalSince1970 - context.savedAt) < 5 else { return nil }
+        return context
+    }
+    /// 舊版把前文一直留著，升級後清掉。
+    static func removeOldContext() {
+        for key in ["contextBefore", "contextAfter", "hostAppID"] { Shared.defaults.removeObject(forKey: key) }
+    }
+
+    // MARK: 遲到的整理版（下一句已經開始錄，上一句才整理好）
+    static var lateRefined: [[String]] {
+        Shared.defaults.array(forKey: Shared.Key.lateRefined) as? [[String]] ?? []
+    }
+    static func addLateRefined(sessionID: String, text: String) {
+        Shared.defaults.set(Array((lateRefined + [[sessionID, text]]).suffix(5)), forKey: Shared.Key.lateRefined)
+        DarwinNotify.post(Shared.Notify.stateChanged)
+    }
+
+    // MARK: 鍵盤直接錄音的草稿
+    struct Draft: Codable {
+        var id: String
+        var text: String
+        var recording: Bool        // 還在收音；false 是已經結束、在等結果
+        var pid = getpid()
+        var at = ProcessInfo.processInfo.systemUptime
+    }
+    private static var drafts: [Draft] {
+        get { Shared.defaults.data(forKey: Shared.Key.drafts).flatMap { try? JSONDecoder().decode([Draft].self, from: $0) } ?? [] }
+        set {
+            if newValue.isEmpty { Shared.defaults.removeObject(forKey: Shared.Key.drafts) }
+            else { Shared.defaults.set(try? JSONEncoder().encode(newValue), forKey: Shared.Key.drafts) }
+        }
+    }
+    static func saveDraft(id: String, text: String, recording: Bool) {
+        save(Draft(id: id, text: text, recording: recording))
+    }
+    static func save(_ draft: Draft) { drafts = drafts.filter { $0.id != draft.id }.suffix(4) + [draft] }
+    static func removeDraft(_ id: String) {
+        let left = drafts.filter { $0.id != id }
+        if left.count != drafts.count { drafts = left }
+    }
+    /// 鍵盤行程不見了（或被系統暫停）：已經辨識到的字存進歷史。
+    /// 只是被暫停的話，之後收完會用同一個編號換成完整版，不會變成兩筆。
+    static func recoverDrafts() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let lost = drafts.filter { $0.pid != getpid() && ($0.at > now || now - $0.at > RecordingLimit.keyboard) }
+        for draft in lost {
+            removeDraft(draft.id)
+            if !draft.text.isEmpty { appendHistory(id: draft.id, transcript: draft.text, refined: draft.text) }
+            saveNotice(draft.text.isEmpty ? "已自動結束，沒辨識成功" : "已自動結束，內容在歷史紀錄")
+            if draft.recording { RecordingLog.failed(draft.id, .closed, "") }
+        }
+    }
 
     // MARK: 歷史
     struct HistoryItem: Codable, Identifiable {
@@ -104,9 +207,15 @@ enum SharedStore {
         else { return [] }
         return items
     }
-    static func appendHistory(transcript: String, refined: String) {
+    /// 同一個編號再存一次是更新，不會多一筆。
+    static func appendHistory(id: String = UUID().uuidString, transcript: String, refined: String) {
         var items = loadHistory()
-        items.insert(HistoryItem(transcript: transcript, refined: refined), at: 0)
+        if let index = items.firstIndex(where: { $0.id == id }) {
+            items[index].transcript = transcript
+            items[index].refined = refined
+        } else {
+            items.insert(HistoryItem(id: id, transcript: transcript, refined: refined), at: 0)
+        }
         items = Array(items.prefix(200))
         if let data = try? JSONEncoder().encode(items) {
             Shared.defaults.set(data, forKey: Shared.Key.historyJSON)
@@ -143,5 +252,10 @@ enum DarwinNotify {
     private final class ObserverBox {
         let handler: () -> Void
         init(handler: @escaping () -> Void) { self.handler = handler }
+        // 通知中心只記位址、不持有；不取消的話，鍵盤關掉後下一次通知會碰到已釋放的記憶體
+        deinit {
+            CFNotificationCenterRemoveEveryObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
+        }
     }
 }

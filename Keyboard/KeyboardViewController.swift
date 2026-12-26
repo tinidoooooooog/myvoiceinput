@@ -1,297 +1,468 @@
+import AVFoundation
+import Combine
 import UIKit
 
-/// 語音輸入鍵盤（Typeless 式 UI）：
-/// 頂列：🌐 切換鍵盤 / ↩︎ 退回逐字稿 / 狀態 / ⌫ 刪除
-/// 中間：即時 partial 文字 + 錄音波形
-/// 下方：大圓麥克風鍵（按住說話）+ 空格 / 換行
-/// 鍵盤擴充不能用麥克風：按住時透過 Darwin notification 通知主 App
-/// （背景 audio session 待命中）錄音；逐字稿先插入，整理版回來後換上。
-final class KeyboardViewController: UIInputViewController {
-    private let statusLabel = UILabel()
-    private let partialLabel = UILabel()
-    private let micButton = UIButton(type: .system)
-    private let undoButton = UIButton(type: .system)
-    private let nextKeyboardButton = UIButton(type: .system)
-    private let deleteButton = UIButton(type: .system)
-    private let spaceButton = UIButton(type: .system)
-    private let returnButton = UIButton(type: .system)
-    private let openAppButton = UIButton(type: .system)
-    private var waveBars: [UIView] = []
-    private let waveRow = UIStackView()
-    private var waveTimer: Timer?
-    private let pulseLayer = CAShapeLayer()
+/// 語音輸入鍵盤。逐字稿先插入，整理版回來後換上。錄音有兩條路，每次按下只走其中一條：
+/// - 待命中：透過 Darwin notification 請主 App 錄。
+/// - 沒開待命：鍵盤自己錄（WebMicrophone），辨識和整理用同一套引擎。開不了就請使用者開待命。
+/// 畫面全部在 KeyboardPanelView，這裡只管文字輸入與狀態同步。
+class KeyboardViewController: UIInputViewController {
+    private let panel = KeyboardPanelView()
+    private var heightConstraint: NSLayoutConstraint?
 
     private var observers: [AnyObject] = []
     private var pollTimer: Timer?
+    private var settleTimer: Timer?
+
     private var activeSessionID = ""
+    private var previousSessionID = ""
+    private var startedAt: TimeInterval = 0
+    private var stoppedAt: TimeInterval = 0
+    private var lastHeardAt: TimeInterval = 0
     private var insertedTranscript = ""
     private var insertedPartial = ""
     private var insertedRefined = ""
     private var lastTranscriptForUndo = ""
-    private var isHolding = false
+    /// 還在整理就接著講下一句時，前面幾句的逐字稿，依序接在目前這句前面。
+    private var trail: [(session: String, text: String)] = []
+    private var isRecording = false
+    private var isWaiting = false        // 已停止錄音，等逐字稿或整理版
+    private var touchedSinceInsert = false
+
+    /// 開始說話的那個輸入框。離開它就停，結果也只能寫回它。
+    private var document: UUID?
+    private var anchor = ""              // 開始說話時游標前的文字
+    private var seesText = false         // 這個 App 會把輸入框的文字告訴鍵盤
+    private var mismatchSince: TimeInterval?
+    private var isShowing = false
+    private var notice: String?          // 自動結束的提示，留在待命畫面上直到下次說話
+
+    let microphone = WebMicrophone()
+    private var recorder: RecordingEngine { .keyboard }
+    private var direct = false           // 這一句是鍵盤自己錄的
+    private var openingSince: TimeInterval?   // 正在開麥克風，還沒開始收音
+    private var blocked: String?         // 鍵盤開不了麥克風；這次打開鍵盤期間都改用待命
+    private var recorderState: AnyCancellable?
+    private var canRecordHere: Bool { Settings.keyboardRecording && blocked == nil }
+
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private let tapHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let doneHaptic = UINotificationFeedbackGenerator()
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        buildUI()
+        // 透明才會露出系統自己的鍵盤底色，淺色、深色與各版 iOS 都會一致
+        view.backgroundColor = .clear
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
+        let height = panel.heightAnchor.constraint(equalToConstant: KeyboardPanelView.regularHeight)
+        height.priority = UILayoutPriority(999)
+        heightConstraint = height
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            panel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            panel.topAnchor.constraint(equalTo: view.topAnchor),
+            panel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            height,
+        ])
+        panel.onMic = { [weak self] in self?.micTapped() }
+        panel.onOpenApp = { [weak self] in self?.openMainApp() }
+        panel.onUndo = { [weak self] in self?.undoTapped() }
+        panel.onSpace = { [weak self] in self?.insertKey(" ") }
+        panel.onReturn = { [weak self] in self?.insertKey("\n") }
+        panel.onDelete = { [weak self] in
+            self?.touchedSinceInsert = true
+            self?.textDocumentProxy.deleteBackward()
+        }
+        panel.orb.levelProvider = { [weak self] in
+            let level = self?.direct == true ? RecordingEngine.keyboard.level : SharedStore.audioLevel
+            if level > 0.12 { self?.lastHeardAt = Date().timeIntervalSince1970 }
+            return CGFloat(level)
+        }
+        panel.globeKey.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        registerForTraitChanges([UITraitVerticalSizeClass.self]) { (controller: KeyboardViewController, _) in
+            controller.updateHeight()
+        }
         observers.append(DarwinNotify.observe(Shared.Notify.stateChanged) { [weak self] in
             DispatchQueue.main.async { self?.refreshFromState() }
         })
+        recorderState = recorder.$state.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            if self?.direct == true { self?.refreshFromState() }
+        }
+        microphone.onAudio = { RecordingEngine.keyboard.ingest($0, loudness: $1) }
+        microphone.onLost = { code in
+            RecordingLog.failed(RecordingEngine.keyboard.sessionID, .capture, code)
+            RecordingEngine.keyboard.microphoneLost()
+        }
+        // 換 App、回主畫面或鎖定螢幕時，鍵盤不一定會收到 viewWillDisappear。
+        // 只看進背景；HostWillResignActive 連拉下控制中心都會發，不能用
+        NotificationCenter.default.addObserver(self, selector: #selector(hostEnteredBackground),
+                                               name: .NSExtensionHostDidEnterBackground, object: nil)
+        for name in [Notification.Name.NSExtensionHostWillEnterForeground, .NSExtensionHostDidBecomeActive] {
+            NotificationCenter.default.addObserver(self, selector: #selector(hostReturned), name: name, object: nil)
+        }
+    }
+
+    @objc private func hostEnteredBackground() {
+        isShowing = false
+        leave()
+        microphone.unload()
+    }
+
+    @objc private func hostReturned() {
+        guard viewIfLoaded?.window != nil else { return }
+        isShowing = true
+        prepareMicrophone()
+    }
+
+    /// 先把收音頁面載好，按下就能馬上開始。這時不開麥克風；待命中用不到就不載。
+    private func prepareMicrophone() {
+        if hasFullAccess, canRecordHere, !SharedStore.engineAlive { microphone.prepare(in: view) }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // 每次打開都是新的一次：清殘留，不認領舊 session
-        activeSessionID = ""
-        insertedTranscript = ""
-        insertedRefined = ""
-        insertedPartial = ""
-        partialLabel.text = ""
-        undoButton.isHidden = true
-        refreshIdleStatus()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.refreshFromState()
-        }
+        // 每次打開都是新的一次：清殘留，不認領舊 session。
+        // 上一個鍵盤要是被系統直接關掉、錄音還開著，這時就停
+        if SharedStore.loadState().phase == .recording { DarwinNotify.post(Shared.Notify.leaveDictation) }
+        SharedStore.recoverDrafts()
+        resetSession()
+        isShowing = true
+        notice = nil
+        blocked = AVAudioApplication.shared.recordPermission == .denied ? "還沒允許麥克風，請開啟待命" : nil
+        prepareMicrophone()
+        panel.showsUndo = false
+        panel.globeKey.isHidden = !needsInputModeSwitchKey
+        updateHeight()
+        updateReturnTitle()
+        if hasFullAccess { Shared.defaults.set(true, forKey: Shared.Key.keyboardReady) }
+        showIdle(animated: false)
+        pollTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+    }
+
+    private func tick() {
+        refreshFromState()
+        if isRecording || isWaiting { SharedStore.keyboardBeat = uptime }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         pollTimer?.invalidate()
-        stopWave()
-        if isHolding { micUp() }
+        cancelSettle()
+        isShowing = false
+        leave()
+        microphone.unload()
     }
 
-    // MARK: - UI
-    private func buildUI() {
-        // 與系統鍵盤同色，整片貼合（含圓角區），不像貼上去的長方形
-        view.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(red: 0.16, green: 0.16, blue: 0.18, alpha: 1)
-            : UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1) }
-
-        // 頂列
-
-        undoButton.setTitle("↩︎ 逐字稿", for: .normal)
-        undoButton.setTitleColor(.secondaryLabel, for: .normal)
-        undoButton.titleLabel?.font = .systemFont(ofSize: 14)
-        undoButton.isHidden = true
-        undoButton.addTarget(self, action: #selector(undoTapped), for: .touchUpInside)
-
-        statusLabel.font = .systemFont(ofSize: 13)
-        statusLabel.textColor = .secondaryLabel
-        statusLabel.textAlignment = .center
-        statusLabel.numberOfLines = 1
-
-        deleteButton.setTitle("⌫", for: .normal)
-        deleteButton.setTitleColor(.secondaryLabel, for: .normal)
-        deleteButton.titleLabel?.font = .systemFont(ofSize: 20)
-        deleteButton.addTarget(self, action: #selector(deleteTapped), for: .touchUpInside)
-
-        let topRow = UIStackView(arrangedSubviews: [undoButton, statusLabel, deleteButton])
-        topRow.axis = .horizontal
-        topRow.spacing = 8
-        topRow.alignment = .center
-
-        // partial 文字
-        partialLabel.font = .systemFont(ofSize: 16)
-        partialLabel.numberOfLines = 2
-        partialLabel.font = .systemFont(ofSize: 16)
-        partialLabel.textAlignment = .center
-
-        // 波形（錄音時跳動）
-        // waveRow 為屬性，待命隱藏
-        waveRow.axis = .horizontal
-        waveRow.spacing = 3
-        waveRow.alignment = .center
-        waveRow.distribution = .fillEqually
-        for _ in 0..<24 {
-            let bar = UIView()
-            bar.backgroundColor = .systemBlue.withAlphaComponent(0.35)
-            bar.layer.cornerRadius = 2
-            bar.heightAnchor.constraint(equalToConstant: 6).isActive = true
-            waveBars.append(bar)
-            waveRow.addArrangedSubview(bar)
-        }
-        waveRow.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        waveRow.alpha = 0
-
-        // 大圓麥克風鍵
-        micButton.setImage(Self.micIcon(), for: .normal)
-        micButton.tintColor = .white
-        micButton.backgroundColor = UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
-        micButton.tintColor = UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
-        micButton.layer.shadowColor = UIColor.black.cgColor
-        micButton.layer.shadowOpacity = 0.22
-        micButton.layer.shadowRadius = 14
-        micButton.layer.shadowOffset = CGSize(width: 0, height: 6)
-        micButton.layer.cornerRadius = 36
-        micButton.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        micButton.heightAnchor.constraint(equalToConstant: 72).isActive = true
-        micButton.addTarget(self, action: #selector(micTapped), for: .touchUpInside)
-
-        spaceButton.setTitle("空白", for: .normal)
-        spaceButton.setTitleColor(.label, for: .normal)
-        spaceButton.titleLabel?.font = .systemFont(ofSize: 15)
-        spaceButton.backgroundColor = .secondarySystemBackground
-        spaceButton.layer.cornerRadius = 12
-        spaceButton.addTarget(self, action: #selector(spaceTapped), for: .touchUpInside)
-
-        returnButton.setTitle("↵", for: .normal)
-        returnButton.setTitleColor(.label, for: .normal)
-        returnButton.titleLabel?.font = .systemFont(ofSize: 20)
-        returnButton.backgroundColor = .secondarySystemBackground
-        returnButton.layer.cornerRadius = 12
-        returnButton.addTarget(self, action: #selector(returnTapped), for: .touchUpInside)
-
-        let bottomRow = UIStackView(arrangedSubviews: [spaceButton, micButton, returnButton])
-        bottomRow.axis = .horizontal
-        bottomRow.spacing = 16
-        bottomRow.alignment = .center
-        bottomRow.distribution = .fill
-        spaceButton.widthAnchor.constraint(equalTo: returnButton.widthAnchor).isActive = true
-        spaceButton.heightAnchor.constraint(equalToConstant: 52).isActive = true
-        returnButton.heightAnchor.constraint(equalToConstant: 52).isActive = true
-
-        openAppButton.setTitle("開啟主 App 啟動待命模式", for: .normal)
-        openAppButton.setTitleColor(.systemBlue, for: .normal)
-        openAppButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        openAppButton.isHidden = true
-        openAppButton.addTarget(self, action: #selector(openMainApp), for: .touchUpInside)
-
-        let stack = UIStackView(arrangedSubviews: [topRow, partialLabel, waveRow, bottomRow, openAppButton])
-        stack.axis = .vertical
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8),
-        ])
-        // 麥克風脈衝光圈（錄音時擴散）
-        pulseLayer.path = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: 72, height: 72)).cgPath
-        pulseLayer.fillColor = UIColor.systemRed.withAlphaComponent(0.35).cgColor
-        pulseLayer.opacity = 0
-        micButton.layer.insertSublayer(pulseLayer, at: 0)
-
-        let height = NSLayoutConstraint(item: view!, attribute: .height,
-                                        relatedBy: .equal, toItem: nil,
-                                        attribute: .notAnAttribute, multiplier: 1, constant: 196)
-        height.priority = .defaultHigh
-        view.addConstraint(height)
-    }
-
-    // MARK: - 波形動畫
-    private func startWave() {
-        stopWave()
-        UIView.animate(withDuration: 0.3) { self.waveRow.alpha = 1 }
-        waveTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            for bar in self.waveBars {
-                let h = CGFloat.random(in: 6...32)
-                bar.constraints.first?.constant = h
-                bar.backgroundColor = .systemRed.withAlphaComponent(0.75)
-            }
-            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseInOut]) { self.view.layoutIfNeeded() }
+    /// 通知正在錄的那一邊。鍵盤自己錄時不發通知，主 App 才不會也跟著動。
+    private func tell(_ command: String) {
+        if !direct {
+            DarwinNotify.post(command)
+        } else if command == Shared.Notify.stopDictation {
+            recorder.endDictation()
+        } else {
+            recorder.keyboardLeft()
         }
     }
 
-    private func stopWave() {
-        UIView.animate(withDuration: 0.3) { self.waveRow.alpha = 0 }
-        waveTimer?.invalidate()
-        waveTimer = nil
-        for bar in waveBars {
-            bar.constraints.first?.constant = 6
-            bar.backgroundColor = .systemBlue.withAlphaComponent(0.35)
+    /// 離開這個輸入框：錄音中就停，結果只進歷史，不再寫任何字。已經貼進去的字留在原處。
+    private func leave() {
+        guard isRecording || isWaiting else { return }
+        if openingSince != nil { return cancelOpening() }
+        let wasRecording = isRecording
+        tell(Shared.Notify.leaveDictation)
+        resetSession()
+        if wasRecording {
+            doneHaptic.notificationOccurred(.warning)
+            finish(.idle("已自動結束"), hold: 1.5)   // 存好之後會換成「內容在歷史紀錄」
+        } else {
+            showIdle()
         }
     }
 
-    private func startPulse() {
-        pulseLayer.removeAllAnimations()
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 1.0; scale.toValue = 1.55
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.5; fade.toValue = 0
-        let group = CAAnimationGroup()
-        group.animations = [scale, fade]
-        group.duration = 1.4
-        group.repeatCount = .infinity
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        pulseLayer.add(group, forKey: "pulse")
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        updateReturnTitle()
     }
 
-    private func stopPulse() {
-        pulseLayer.removeAllAnimations()
-        pulseLayer.opacity = 0
+    private func updateHeight() {
+        heightConstraint?.constant = traitCollection.verticalSizeClass == .compact
+            ? KeyboardPanelView.compactHeight : KeyboardPanelView.regularHeight
     }
 
-    // MARK: - 按鍵動作
-    @objc private func micTapped() {
-        if isHolding { micUp() } else { micDown() }
+    private func updateReturnTitle() {
+        switch textDocumentProxy.returnKeyType ?? .default {
+        case .send: panel.returnTitle = "傳送"
+        case .search, .google, .yahoo: panel.returnTitle = "搜尋"
+        case .go: panel.returnTitle = "前往"
+        case .next: panel.returnTitle = "下一個"
+        case .done: panel.returnTitle = "完成"
+        case .join: panel.returnTitle = "加入"
+        default: panel.returnTitle = "換行"
+        }
     }
 
-    private func micDown() {
-        guard SharedStore.engineAlive else {
-            statusLabel.text = "主 App 待命模式未啟動（或已被系統回收）"
-            openAppButton.isHidden = false
+    // MARK: - 錄音
+
+    private func micTapped() {
+        if openingSince != nil { cancelOpening() } else if isRecording { stopRecording() } else { startRecording() }
+    }
+
+    private func startRecording() {
+        let standby = SharedStore.engineAlive   // 待命開著就照舊由主 App 錄，不會兩邊同時錄
+        guard standby || canRecordHere else { showIdle(); return }
+        // 收尾只有幾百毫秒，這時重錄會讓上一句遺失
+        if isWaiting, insertedTranscript.isEmpty { return }
+        cancelSettle()
+        previousSessionID = SharedStore.loadState().sessionID
+        let unfinished = isWaiting && cursorFollows(insertedTranscript)
+            ? trail + [(activeSessionID, insertedTranscript)] : []
+        resetSession()
+        trail = unfinished
+        isRecording = true
+        isShowing = true
+        notice = nil
+        document = documentID
+        anchor = textDocumentProxy.documentContextBeforeInput ?? ""
+        SharedStore.keyboardBeat = uptime
+        startedAt = Date().timeIntervalSince1970
+        lastHeardAt = startedAt
+        panel.showsUndo = false
+        direct = !standby
+        tapHaptic.impactOccurred()
+        if direct { return openMicrophone() }
+        if let context = fieldContext { SharedStore.saveContext(context) } else { SharedStore.clearContext() }
+        DarwinNotify.post(Shared.Notify.startDictation)
+        panel.render(.recording(seconds: 0, quiet: false))
+        microphone.unload()   // 待命是後來才開的：收音頁面用不到了
+    }
+
+    // MARK: 鍵盤直接錄音
+
+    private func openMicrophone() {
+        openingSince = uptime
+        panel.render(.processing("正在開麥克風"))
+        microphone.open(in: view, noiseReduction: Settings.noiseReduction) { [weak self] problem in
+            self?.microphoneOpened(problem)
+        }
+    }
+
+    private func microphoneOpened(_ problem: String?) {
+        guard let since = openingSince else { return microphone.close() }
+        openingSince = nil
+        if let problem {
+            let allowed = AVAudioApplication.shared.recordPermission == .granted
+            RecordingLog.failed(UUID().uuidString, allowed ? .capture : .permission, problem)
+            blocked = allowed ? "鍵盤收不到聲音，請開啟待命" : "還沒允許麥克風，請開啟待命"
+            resetSession()
+            doneHaptic.notificationOccurred(.warning)
+            showIdle()
             return
         }
-        isHolding = true
-        openAppButton.isHidden = true
-        undoButton.isHidden = true
+        recorder.closeMicrophone = { [weak self] in self?.releaseMicrophone() }
+        recorder.startSession(context: fieldContext?.clipped, source: .keyboard)
+        activeSessionID = recorder.sessionID
+        RecordingLog.update(activeSessionID) { $0.opened = self.uptime - since }
+        startedAt = Date().timeIntervalSince1970
+        lastHeardAt = startedAt
+        tapHaptic.impactOccurred()
+        panel.render(.recording(seconds: 0, quiet: false))
+    }
+
+    /// 還沒開始收音就又按一下、或離開了：什麼都沒錄到，直接回到原本的畫面。
+    private func cancelOpening() {
+        microphone.close()
+        resetSession()
+        showIdle()
+    }
+
+    private func releaseMicrophone() {
+        microphone.close()
+        let id = recorder.sessionID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [microphone] in
+            // 馬上又開始講下一句的話，這時開著的是下一句的
+            guard !RecordingEngine.keyboard.isRecording else { return }
+            RecordingLog.update(id) { $0.released = !microphone.isCapturing }
+        }
+    }
+
+    /// 密碼欄系統會換成自己的鍵盤；驗證碼、信用卡這類有標示的欄位也不送。
+    private var fieldContext: InputContext? {
+        let secret: [UITextContentType] = [.password, .newPassword, .oneTimeCode, .creditCardNumber]
+        let type = textDocumentProxy.textContentType ?? nil
+        guard Settings.usesFieldContext, textDocumentProxy.isSecureTextEntry != true,
+              !secret.contains(where: { $0 == type }) else { return nil }
+        return InputContext(before: textDocumentProxy.documentContextBeforeInput ?? "",
+                            after: textDocumentProxy.documentContextAfterInput ?? "")
+    }
+
+    private func stopRecording() {
+        guard isRecording else { return }
+        isRecording = false
+        isWaiting = true
+        stoppedAt = Date().timeIntervalSince1970
+        tell(Shared.Notify.stopDictation)
+        tapHaptic.impactOccurred(intensity: 0.7)
+        panel.render(.processing("聽寫中"))
+    }
+
+    private func resetSession() {
+        activeSessionID = ""
+        openingSince = nil
         insertedTranscript = ""
         insertedRefined = ""
         insertedPartial = ""
-        partialLabel.text = ""
-        SharedStore.saveContext(
-            before: textDocumentProxy.documentContextBeforeInput ?? "",
-            after: textDocumentProxy.documentContextAfterInput ?? "",
-            hostAppID: nil)
-        activeSessionID = ""
-        DarwinNotify.post(Shared.Notify.startDictation)
-        statusLabel.text = "錄音中…再點一次結束"
-        micButton.backgroundColor = UIColor(red: 0.92, green: 0.26, blue: 0.28, alpha: 1)
-        micButton.tintColor = .white
-        UIView.animate(withDuration: 0.35, delay: 0,
-                       usingSpringWithDamping: 0.55, initialSpringVelocity: 0.8) {
-            self.micButton.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
+        isRecording = false
+        isWaiting = false
+        touchedSinceInsert = false
+        trail = []
+        document = nil
+        anchor = ""
+        seesText = false
+        mismatchSince = nil
+    }
+
+    // MARK: - 收尾畫面
+
+    private func showIdle(animated: Bool = true) {
+        cancelSettle()
+        if !hasFullAccess {
+            panel.render(.needsFullAccess, animated: animated)
+        } else if !SharedStore.engineAlive, !canRecordHere {
+            panel.render(.needsStandby(blocked ?? "先開啟待命，才能說話"), animated: animated)
+        } else {
+            if isShowing, let new = SharedStore.takeNotice() { notice = new }
+            panel.render(.idle(notice ?? "點一下開始說話"), animated: animated)
         }
-        startPulse()
-        startWave()
     }
 
-    private func micUp() {
-        guard isHolding else { return }
-        isHolding = false
-        DarwinNotify.post(Shared.Notify.stopDictation)
-        statusLabel.text = "辨識收尾中…"
-        micButton.backgroundColor = UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
-        micButton.tintColor = UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
-        UIView.animate(withDuration: 0.35, delay: 0,
-                       usingSpringWithDamping: 0.6, initialSpringVelocity: 0.6) {
-            self.micButton.transform = .identity
+    private func cancelSettle() {
+        settleTimer?.invalidate()
+        settleTimer = nil
+    }
+
+    private func finish(_ screen: KeyboardPanelView.Screen, hold: TimeInterval) {
+        isRecording = false
+        isWaiting = false
+        panel.render(screen)
+        cancelSettle()
+        settleTimer = Timer.scheduledTimer(withTimeInterval: hold, repeats: false) { [weak self] _ in
+            self?.settleTimer = nil
+            self?.showIdle()
         }
-        stopPulse()
-        stopWave()
     }
 
-    @objc private func undoTapped() {
-        guard !insertedRefined.isEmpty else { return }
-        deleteBackward(count: insertedRefined.count)
-        textDocumentProxy.insertText(lastTranscriptForUndo)
-        insertedRefined = ""
-        undoButton.isHidden = true
-        statusLabel.text = "已退回逐字稿"
+    private func finishDone(_ text: String) {
+        doneHaptic.notificationOccurred(.success)
+        finish(.done(text), hold: 1.1)
     }
 
-    @objc private func deleteTapped() { textDocumentProxy.deleteBackward() }
-    @objc private func spaceTapped() { textDocumentProxy.insertText(" ") }
-    @objc private func returnTapped() { textDocumentProxy.insertText("\n") }
+    private func finishProblem(_ text: String) {
+        doneHaptic.notificationOccurred(.warning)
+        finish(.problem(text), hold: 4)
+    }
+
+    /// 伺服器原始錯誤太長，鍵盤只講下一步；完整訊息在主 App 看得到。
+    private func short(_ message: String) -> String {
+        message.isEmpty || message.count > 16 ? "沒辨識成功，再說一次" : message
+    }
+
+    // MARK: - 文字
+
+    private func insertKey(_ text: String) {
+        touchedSinceInsert = true
+        textDocumentProxy.insertText(text)
+    }
 
     private func deleteBackward(count: Int) {
         for _ in 0..<count { textDocumentProxy.deleteBackward() }
     }
 
-    @objc private func openMainApp() {
+    /// 游標前是不是還是我們剛插入的那段。使用者可能已經打字、換行或移動游標，
+    /// 這時照字數往回刪會刪到別的內容。
+    private func cursorFollows(_ text: String) -> Bool {
+        guard sameDocument() else { return false }
+        guard let before = textDocumentProxy.documentContextBeforeInput else { return !touchedSinceInsert && !seesText }
+        if before.count >= text.count {
+            if !text.isEmpty, before.hasSuffix(text) { seesText = true }
+            return before.hasSuffix(text)
+        }
+        // 系統只給游標前的一小段，拿得到的部分吻合就算
+        return !touchedSinceInsert && !before.isEmpty && text.hasSuffix(before)
+    }
+
+    /// 官方用來分辨輸入框的編號。宣告是一定有值，但系統內部可能是空的，直接讀會閃退。
+    private var documentID: UUID? {
+        let name = NSSelectorFromString("documentIdentifier")
+        guard let proxy = textDocumentProxy as? NSObject, proxy.responds(to: name) else { return nil }
+        return proxy.perform(name)?.takeUnretainedValue() as? UUID
+    }
+
+    /// 只比字母、數字和漢字：有些 App 會自己改空白或標點。
+    private func letters(_ text: String) -> String { text.filter { $0.isLetter || $0.isNumber } }
+
+    private func sameDocument() -> Bool {
+        guard let id = documentID, let document, id != document else { return true }
+        // 編號變了，但我們剛寫的字還在游標前：是同一個輸入框
+        let mine = letters([insertedRefined, insertedTranscript, insertedPartial].first { !$0.isEmpty } ?? "")
+        guard mine.count >= 2, letters(textDocumentProxy.documentContextBeforeInput ?? "").hasSuffix(mine) else { return false }
+        self.document = id
+        return true
+    }
+
+    private enum Place { case here, unsure, left }
+
+    /// 還在開始說話的那個位置嗎？同一個 App 換對話時，輸入框編號可能不變，所以也看游標前的文字。
+    /// 剛插入的字要一下子才讀得到，對不上時先停止寫字，超過 1 秒才算離開。
+    private func place() -> Place {
+        guard sameDocument() else { return .left }
+        let text = textDocumentProxy.documentContextBeforeInput ?? ""
+        // 逐字稿插入之後，換整理版前自己會再確認
+        guard insertedTranscript.isEmpty else {
+            if text.hasSuffix(insertedTranscript) { seesText = true }
+            return .here
+        }
+        let now = uptime
+        if insertedPartial.isEmpty, isRecording, Date().timeIntervalSince1970 - startedAt < 0.5 {
+            anchor = text   // 鍵盤剛打開時，系統可能還沒把文字送來
+            return .here
+        }
+        let before = letters(text), expected = letters(anchor + insertedPartial)
+        let length = min(before.count, expected.count)
+        let matches = length > 0 ? before.suffix(length) == expected.suffix(length) : before.isEmpty == expected.isEmpty
+        if matches {
+            if length > 0 { seesText = true }
+            mismatchSince = nil
+            return .here
+        }
+        // 有些 App 從不提供文字，這時只能靠編號
+        guard seesText || expected.isEmpty else { return .here }
+        let since = mismatchSince ?? now
+        mismatchSince = since
+        return now - since > 1 ? .left : .unsure
+    }
+
+    private func undoTapped() {
+        guard !insertedRefined.isEmpty else { return }
+        defer {
+            insertedRefined = ""
+            panel.showsUndo = false
+        }
+        guard cursorFollows(insertedRefined) else {
+            finishProblem("文字改過了，逐字稿在 App 的歷史裡")
+            return
+        }
+        deleteBackward(count: insertedRefined.count)
+        textDocumentProxy.insertText(lastTranscriptForUndo)
+        tapHaptic.impactOccurred(intensity: 0.7)
+        finish(.idle("已改回逐字稿"), hold: 1.6)
+    }
+
+    private func openMainApp() {
         guard let url = URL(string: "voiceinput://standby") else { return }
         var responder: UIResponder? = self
         while let r = responder {
@@ -304,30 +475,61 @@ final class KeyboardViewController: UIInputViewController {
         extensionContext?.open(url, completionHandler: nil)
     }
 
-    private func refreshIdleStatus() {
-        if SharedStore.engineAlive {
-            statusLabel.text = "待命就緒，點麥克風開始說話"
-            openAppButton.isHidden = true
-        } else {
-            statusLabel.text = "主 App 待命模式未啟動"
-            openAppButton.isHidden = false
-        }
-    }
-
     // MARK: - 狀態同步（先貼後換）
+
     private func refreshFromState() {
-        let s = SharedStore.loadState()
-        if activeSessionID.isEmpty, s.phase == .recording {
-            activeSessionID = s.sessionID
-        }
-        guard !activeSessionID.isEmpty, s.sessionID == activeSessionID else {
-            if activeSessionID.isEmpty, s.phase == .idle { refreshIdleStatus() }
+        guard isShowing else { return }
+        // 鍵盤被系統暫停過：主 App 早就當作離開而停了，回來也不補貼
+        if isRecording || isWaiting, uptime - SharedStore.keyboardBeat > RecordingLimit.keyboard { leave() }
+        let s = direct ? recorder.state : SharedStore.loadState()
+        applyLateRefined()
+        guard isRecording || isWaiting else {
+            if settleTimer == nil { showIdle() }
             return
         }
+        if openingSince != nil {
+            if place() == .left { leave() }
+            return
+        }
+        if activeSessionID.isEmpty {
+            if !s.sessionID.isEmpty, s.sessionID != previousSessionID {
+                activeSessionID = s.sessionID
+            } else if s.phase == .error, s.updatedAt >= startedAt {
+                finishProblem(short(s.errorMessage))
+                return
+            }
+        }
+        // 主 App 被系統收掉時狀態不會再更新，別讓畫面一直停在錄音中
+        if !direct, !SharedStore.engineAlive {
+            resetSession()
+            finishProblem("待命中斷了，請重新開啟")
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        // 主 App 還活著卻沒接到、或收尾卡住時的保險；主 App 自己最慢約 30 秒就會回報失敗
+        let unanswered = activeSessionID.isEmpty && now - startedAt > 5
+        let stuck = isWaiting && now - max(stoppedAt, s.updatedAt) > 60
+        if unanswered || stuck {
+            let kept = !insertedTranscript.isEmpty
+            if isRecording { tell(Shared.Notify.stopDictation) }
+            resetSession()
+            finishProblem(kept ? "沒整理成功，先留逐字稿" : "沒有回應，再說一次")
+            return
+        }
+        if isRecording {
+            panel.render(.recording(seconds: Int(now - startedAt), quiet: now - lastHeardAt > 3))
+        }
+        if s.left, !activeSessionID.isEmpty, s.sessionID == activeSessionID { return leave() }
+        switch place() {
+        case .left: leave(); return
+        case .unsure: return
+        case .here: break
+        }
+        guard !activeSessionID.isEmpty, s.sessionID == activeSessionID else { return }
 
         switch s.phase {
         case .recording, .finalizing:
-            // 即時逐字輸入：字幕直接寫進輸入框，新字往後加、修正就刪舊換新
+            // 即時逐字輸入：新字往後加、修正就刪舊換新
             if s.partialText != insertedPartial {
                 let common = zip(insertedPartial, s.partialText).prefix(while: { $0 == $1 }).count
                 deleteBackward(count: insertedPartial.count - common)
@@ -335,79 +537,94 @@ final class KeyboardViewController: UIInputViewController {
                 if !suffix.isEmpty { textDocumentProxy.insertText(suffix) }
                 insertedPartial = s.partialText
             }
-            partialLabel.text = ""
-            if s.phase == .finalizing { statusLabel.text = "辨識收尾中…" }
-        case .finalizing:
-            partialLabel.text = s.partialText
-            statusLabel.text = "辨識收尾中…"
+            if s.phase == .finalizing, isRecording {
+                isRecording = false
+                isWaiting = true
+                panel.render(.processing("聽寫中"))
+            }
         case .transcript, .refining:
-            if insertedTranscript.isEmpty, !s.transcript.isEmpty {
-                if !insertedPartial.isEmpty {
-                    deleteBackward(count: insertedPartial.count)
-                    insertedPartial = ""
-                }
-                textDocumentProxy.insertText(s.transcript)
-                insertedTranscript = s.transcript
-                lastTranscriptForUndo = s.transcript
-                statusLabel.text = s.phase == .refining ? "已插入逐字稿，整理中…" : "完成"
-                partialLabel.text = ""
+            insertTranscript(s.transcript)
+            if !s.errorMessage.isEmpty {
+                finishProblem("沒整理成功，先留逐字稿")
+            } else if s.phase == .refining {
+                isRecording = false
+                isWaiting = true
+                panel.render(.processing("整理中"))
+            } else if !Settings.refineEnabled {
+                finishDone("好了")
             }
         case .refined:
-            if insertedRefined.isEmpty, !s.refinedText.isEmpty {
-                if !insertedTranscript.isEmpty {
-                    deleteBackward(count: insertedTranscript.count)
-                    insertedTranscript = ""
-                }
-                textDocumentProxy.insertText(s.refinedText)
-                insertedRefined = s.refinedText
-                undoButton.isHidden = (s.refinedText == lastTranscriptForUndo)
-                statusLabel.text = "完成（已整理）"
-                partialLabel.text = ""
-            }
+            insertTranscript(s.transcript)
+            replaceWithRefined(s.refinedText, retry: true)
         case .error:
             let salvage = !s.refinedText.isEmpty ? s.refinedText : s.transcript
-            if !salvage.isEmpty { UIPasteboard.general.string = salvage }
-            statusLabel.text = salvage.isEmpty ? s.errorMessage : "已複製到剪貼簿，長按貼上"
-            micButton.backgroundColor = UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
-        micButton.tintColor = UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1)
-            micButton.transform = .identity
-            stopWave()
+            if salvage.isEmpty {
+                finishProblem(short(s.errorMessage))
+            } else {
+                UIPasteboard.general.string = salvage
+                finishProblem("已複製，長按就能貼上")
+            }
         case .idle:
-            refreshIdleStatus()
+            break
         }
     }
-}
 
+    /// 上一句的整理版晚到：把它和後面已經輸入的內容一起重排，游標仍在最後。
+    private func applyLateRefined() {
+        guard !trail.isEmpty else { return }
+        for late in SharedStore.lateRefined where late.count == 2 {
+            guard let index = trail.firstIndex(where: { $0.session == late[0] }) else { continue }
+            let current = [insertedRefined, insertedTranscript, insertedPartial].first { !$0.isEmpty } ?? ""
+            let after = trail[(index + 1)...].map(\.text).joined() + current
+            let old = trail[index].text + after
+            // 對不上就先不動，下次輪詢再試；使用者改過文字就永遠不換，整理版在歷史裡
+            guard cursorFollows(old) else { return }
+            deleteBackward(count: old.count)
+            textDocumentProxy.insertText(late[1] + after)
+            let oldTrail = trail.map(\.text).joined()
+            trail[index] = (session: "", text: late[1])
+            if anchor.hasSuffix(oldTrail) { anchor.removeLast(oldTrail.count) }
+            anchor += trail.map(\.text).joined()
+        }
+    }
 
-extension KeyboardViewController {
-    /// 自繪麥克風圖示（不用系統預設圖示）：膠囊麥頭＋U 型支架＋底座
-    static func micIcon() -> UIImage {
-        let size = CGSize(width: 34, height: 34)
-        return UIGraphicsImageRenderer(size: size).image { ctx in
-            let c = ctx.cgContext
-            c.setFillColor(UIColor.white.cgColor)
-            c.setStrokeColor(UIColor.white.cgColor)
-            // 麥頭膠囊
-            let head = UIBezierPath(roundedRect: CGRect(x: 12.5, y: 2, width: 9, height: 16),
-                                    cornerRadius: 4.5)
-            head.fill()
-            // 麥頭橫紋
-            c.setStrokeColor(UIColor.black.withAlphaComponent(0.25).cgColor)
-            c.setLineWidth(1.2)
-            for y in [7.0, 10.5, 14.0] {
-                c.move(to: CGPoint(x: 14, y: y)); c.addLine(to: CGPoint(x: 20, y: y)); c.strokePath()
+    private func insertTranscript(_ text: String) {
+        guard !text.isEmpty, text != insertedTranscript, insertedRefined.isEmpty else { return }
+        if !insertedTranscript.isEmpty {
+            // 正式結果晚到、比剛才的完整：補上缺的字。對不上就等下次輪詢
+            guard cursorFollows(insertedTranscript) else { return }
+            deleteBackward(count: insertedTranscript.count)
+        }
+        deleteBackward(count: insertedPartial.count)
+        insertedPartial = ""
+        textDocumentProxy.insertText(text)
+        insertedTranscript = text
+        lastTranscriptForUndo = text
+        touchedSinceInsert = false
+    }
+
+    private func replaceWithRefined(_ text: String, retry: Bool) {
+        guard isWaiting || isRecording, insertedRefined.isEmpty, !text.isEmpty else { return }
+        guard text != insertedTranscript else { finishDone("好了"); return }
+        guard cursorFollows(insertedTranscript) else {
+            // 剛插入時系統給的上下文可能還沒更新，隔一下再確認一次
+            if retry {
+                let session = activeSessionID
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    guard let self, self.activeSessionID == session else { return }
+                    self.replaceWithRefined(text, retry: false)
+                }
+            } else {
+                finishProblem("文字改過了，整理版在 App 的歷史裡")
             }
-            // U 型支架
-            c.setStrokeColor(UIColor.white.cgColor)
-            c.setLineWidth(2.6)
-            c.setLineCap(.round)
-            let arc = UIBezierPath(arcCenter: CGPoint(x: 17, y: 15), radius: 9,
-                                   startAngle: 0, endAngle: .pi, clockwise: true)
-            arc.stroke()
-            // 支柱與底座
-            c.move(to: CGPoint(x: 17, y: 24)); c.addLine(to: CGPoint(x: 17, y: 29)); c.strokePath()
-            c.setLineWidth(3)
-            c.move(to: CGPoint(x: 11, y: 31)); c.addLine(to: CGPoint(x: 23, y: 31)); c.strokePath()
-        }.withRenderingMode(.alwaysTemplate)
+            return
+        }
+        deleteBackward(count: insertedTranscript.count)
+        textDocumentProxy.insertText(text)
+        insertedRefined = text
+        lastTranscriptForUndo = direct ? recorder.state.transcript : SharedStore.loadState().transcript
+        touchedSinceInsert = false
+        finishDone("整理好了")
+        panel.showsUndo = true
     }
 }
