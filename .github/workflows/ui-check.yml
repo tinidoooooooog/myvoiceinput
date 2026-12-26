@@ -15,7 +15,7 @@ concurrency:
 jobs:
   simulator:
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       BUNDLE: com.chechangche.voiceinput
     steps:
@@ -36,6 +36,14 @@ jobs:
               -derivedDataPath build/DerivedData \
               CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO | tee -a build.log | grep -E "error:|warning:|BUILD"
           done
+          xcodebuild build-for-testing \
+            -project VoiceInput.xcodeproj -scheme LifecycleUITests -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO | tee -a build.log | grep -E "error:|warning:|BUILD"
+          # 只改模擬器這份，讓它能連本機的假伺服器；正式版不放寬
+          APP=build/DerivedData/Build/Products/Debug-iphonesimulator/VoiceInput.app
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$APP/Info.plist"
+          codesign --force --sign - --preserve-metadata=entitlements "$APP"
 
       - name: Capture screens
         run: ./scripts/capture-ui.sh

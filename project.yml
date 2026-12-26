@@ -106,3 +106,35 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.harness
+
+  # 在模擬器實際操作 App：換 App、鎖定、控制中心。同樣只給 UI check 用
+  LifecycleUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests
+    dependencies:
+      - target: VoiceInput
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chechangche.voiceinput.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: VoiceInput
+
+# 有寫就全部寫明：TestFlight 用的 VoiceInput 不能依賴 Xcode 自動產生
+schemes:
+  VoiceInput:
+    build:
+      targets:
+        VoiceInput: all
+  KeyboardHarness:
+    build:
+      targets:
+        KeyboardHarness: all
+  LifecycleUITests:
+    build:
+      targets:
+        LifecycleUITests: [test]
+    test:
+      targets:
+        - LifecycleUITests

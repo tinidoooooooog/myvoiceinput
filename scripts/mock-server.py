@@ -8,12 +8,13 @@ from aiohttp import web
 HEAD = "明天下午三點"
 drops = 0
 hangs = 0
-cuts = 0
+cuts = set()
+total = 0  # 全部連線收到的聲音位元組，用來確認停止後真的沒有再送
 nofinals = 0
 
 
 async def asr(request):
-    global drops, hangs, cuts, nofinals
+    global drops, hangs, nofinals, total
     ws = web.WebSocketResponse()
     await ws.prepare(request)
     model, started, received, live, summary = "", False, 0, False, ""
@@ -32,11 +33,14 @@ async def asr(request):
                 break
             if model == "pause" and received == 0:
                 await text("第一句，", end=True)
-            elif received == 0 and live and model not in ("count", "late", "hang", "params"):
+            elif received == 0 and live and model not in ("count", "late", "hang", "params", "quiet"):
                 await text(HEAD)
             received += len(msg.data)
-            if model == "cut" and cuts == 0 and received > 64000:
-                cuts += 1
+            total += len(msg.data)
+            if model == "talk":
+                await text("說" * (received // 16000 + 1))  # 每半秒一個新的字
+            if model.startswith("cut") and model not in cuts and received > 64000:
+                cuts.add(model)
                 await ws.close()
                 break
             continue
@@ -53,7 +57,7 @@ async def asr(request):
             if model == "reject":
                 await event("task-failed", error_message="Model not exist.")
                 break
-            if model == "down":
+            if model in ("down", "dead"):
                 await ws.close()
                 break
             if model == "hang" and hangs == 0:
@@ -80,7 +84,10 @@ async def asr(request):
                 await text("第二句", end=True)
                 await event("task-finished")
                 continue
-            final = {"count": f"收到{received}", "params": summary, "cut": f"補送{received}|{summary}",
+            if model == "quiet":
+                await event("task-finished")
+                continue
+            final = {"count": f"收到{received}", "params": summary, "cut": f"補送{received}|{summary}", "cut2": f"補送{received}",
                      "fallback": f"退回{name[-9:]}{received}|{summary}", "drop": "重送成功", "hang": "重送成功"}.get(model, HEAD + "開會記得帶電腦")
             # 用量是這次任務的累計：中間先回一部分，結束時回全部。其他模型不回，讓客戶端估算
             counted = model == "fallback"
@@ -115,6 +122,11 @@ async def chat(request):
     return response
 
 
+async def received_total(request):
+    return web.Response(text=str(total))
+
+
 app = web.Application()
-app.add_routes([web.get("/asr", asr), web.post("/v1/chat/completions", chat)])
+app.add_routes([web.get("/asr", asr), web.post("/v1/chat/completions", chat),
+                web.get("/received", received_total)])
 web.run_app(app, host="127.0.0.1", port=8765, print=None)

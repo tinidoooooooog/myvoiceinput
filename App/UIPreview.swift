@@ -1,5 +1,6 @@
 #if DEBUG && targetEnvironment(simulator)
 import SwiftUI
+import UserNotifications
 
 /// 只在模擬器的 Debug 版存在，用假資料把每個畫面叫出來給 CI 截圖：
 /// `simctl launch booted com.chechangche.voiceinput -uiPreview kb-demo`
@@ -18,7 +19,12 @@ struct UIPreview: View {
 
     var body: some View {
         switch name {
-        case "app-first", "app-result": RootView()
+        case "app-first", "app-result", "app-notice", "app-lifecycle": RootView()
+        // 系統提示蓋在 App 上：真的權限詢問
+        case "app-lifecycle-alert": RootView().task {
+            try? await Task.sleep(for: .seconds(8))
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+        }
         case "app-demo": RootView().task { await Self.playApp() }
         case "app-history": RootView(tab: .history)
         case "app-vocabulary": RootView(tab: .vocabulary)
@@ -69,6 +75,15 @@ struct UIPreview: View {
         Shared.defaults.set(!first, forKey: Shared.Key.keyboardReady)
         SharedStore.vocabulary = ["免拍字", "信義區", "Typeless", "百煉"]
         SharedStore.clearHistory()
+        if name == "app-notice" { SharedStore.saveNotice("已自動結束，內容在歷史紀錄") }
+        if name.hasPrefix("app-lifecycle") {
+            // LifecycleUITests 用真的麥克風和引擎，只有伺服器是假的
+            Settings.testServer = "127.0.0.1:8765"
+            Settings.asrModel = Settings.defaultASRModel + "#tail"
+            Settings.refineEnabled = false
+            SharedStore.clearHistory()
+            return
+        }
         if name.hasPrefix("app-usage") || name == "app-settings" { seedUsage() }
         for item in [("報價單改成三百，三百五十元今天寄出", "報價單改成350元，今天寄出"),
                      ("呃我晚點到你們先點餐", "我晚點到，你們先點餐"), (raw, refined)] {
@@ -160,6 +175,7 @@ private struct KeyboardStage: View {
         switch name {
         case "kb-standby": screen = .needsStandby
         case "kb-access": screen = .needsFullAccess
+        case "kb-notice": screen = .idle("太久沒說話，已自動結束，內容在歷史紀錄")
         case "kb-problem": screen = .problem("沒聽到內容，再說一次")
         case "kb-recording": screen = .recording(seconds: 7, quiet: false)
         case "kb-done":

@@ -26,6 +26,15 @@ final class KeyboardViewController: UIInputViewController {
     private var isWaiting = false        // 已停止錄音，等逐字稿或整理版
     private var touchedSinceInsert = false
 
+    /// 開始說話的那個輸入框。離開它就停，結果也只能寫回它。
+    private var document: UUID?
+    private var anchor = ""              // 開始說話時游標前的文字
+    private var seesText = false         // 這個 App 會把輸入框的文字告訴鍵盤
+    private var mismatchSince: TimeInterval?
+    private var isShowing = false
+    private var notice: String?          // 自動結束的提示，留在待命畫面上直到下次說話
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
     private let tapHaptic = UIImpactFeedbackGenerator(style: .medium)
     private let doneHaptic = UINotificationFeedbackGenerator()
 
@@ -66,28 +75,69 @@ final class KeyboardViewController: UIInputViewController {
         observers.append(DarwinNotify.observe(Shared.Notify.stateChanged) { [weak self] in
             DispatchQueue.main.async { self?.refreshFromState() }
         })
+        // 換 App、回主畫面或鎖定螢幕時，鍵盤不一定會收到 viewWillDisappear。
+        // 只看進背景；HostWillResignActive 連拉下控制中心都會發，不能用
+        NotificationCenter.default.addObserver(self, selector: #selector(hostEnteredBackground),
+                                               name: .NSExtensionHostDidEnterBackground, object: nil)
+        for name in [Notification.Name.NSExtensionHostWillEnterForeground, .NSExtensionHostDidBecomeActive] {
+            NotificationCenter.default.addObserver(self, selector: #selector(hostReturned), name: name, object: nil)
+        }
+    }
+
+    @objc private func hostEnteredBackground() {
+        leave()
+        isShowing = false
+    }
+
+    @objc private func hostReturned() {
+        if viewIfLoaded?.window != nil { isShowing = true }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // 每次打開都是新的一次：清殘留，不認領舊 session
+        // 每次打開都是新的一次：清殘留，不認領舊 session。
+        // 上一個鍵盤要是被系統直接關掉、錄音還開著，這時就停
+        if SharedStore.loadState().phase == .recording { DarwinNotify.post(Shared.Notify.leaveDictation) }
         resetSession()
+        isShowing = true
+        notice = nil
         panel.showsUndo = false
         panel.globeKey.isHidden = !needsInputModeSwitchKey
         updateHeight()
         updateReturnTitle()
         if hasFullAccess { Shared.defaults.set(true, forKey: Shared.Key.keyboardReady) }
         showIdle(animated: false)
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.refreshFromState()
-        }
+        pollTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+    }
+
+    private func tick() {
+        refreshFromState()
+        if isRecording || isWaiting { SharedStore.keyboardBeat = uptime }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         pollTimer?.invalidate()
         cancelSettle()
-        if isRecording { stopRecording() }
+        leave()
+        isShowing = false
+    }
+
+    /// 離開這個輸入框：錄音中就停，結果只進歷史，不再寫任何字。已經貼進去的字留在原處。
+    private func leave() {
+        guard isRecording || isWaiting else { return }
+        let wasRecording = isRecording
+        DarwinNotify.post(Shared.Notify.leaveDictation)
+        resetSession()
+        if wasRecording {
+            doneHaptic.notificationOccurred(.warning)
+            finish(.idle("已自動結束"), hold: 1.5)   // 存好之後會換成「內容在歷史紀錄」
+        } else {
+            showIdle()
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -129,6 +179,11 @@ final class KeyboardViewController: UIInputViewController {
         resetSession()
         trail = unfinished
         isRecording = true
+        isShowing = true
+        notice = nil
+        document = documentID
+        anchor = textDocumentProxy.documentContextBeforeInput ?? ""
+        SharedStore.keyboardBeat = uptime
         startedAt = Date().timeIntervalSince1970
         lastHeardAt = startedAt
         panel.showsUndo = false
@@ -171,6 +226,10 @@ final class KeyboardViewController: UIInputViewController {
         isWaiting = false
         touchedSinceInsert = false
         trail = []
+        document = nil
+        anchor = ""
+        seesText = false
+        mismatchSince = nil
     }
 
     // MARK: - 收尾畫面
@@ -182,7 +241,8 @@ final class KeyboardViewController: UIInputViewController {
         } else if !SharedStore.engineAlive {
             panel.render(.needsStandby, animated: animated)
         } else {
-            panel.render(.idle("點一下開始說話"), animated: animated)
+            if isShowing, let new = SharedStore.takeNotice() { notice = new }
+            panel.render(.idle(notice ?? "點一下開始說話"), animated: animated)
         }
     }
 
@@ -231,10 +291,65 @@ final class KeyboardViewController: UIInputViewController {
     /// 游標前是不是還是我們剛插入的那段。使用者可能已經打字、換行或移動游標，
     /// 這時照字數往回刪會刪到別的內容。
     private func cursorFollows(_ text: String) -> Bool {
-        guard let before = textDocumentProxy.documentContextBeforeInput else { return !touchedSinceInsert }
-        if before.count >= text.count { return before.hasSuffix(text) }
+        guard sameDocument() else { return false }
+        guard let before = textDocumentProxy.documentContextBeforeInput else { return !touchedSinceInsert && !seesText }
+        if before.count >= text.count {
+            if !text.isEmpty, before.hasSuffix(text) { seesText = true }
+            return before.hasSuffix(text)
+        }
         // 系統只給游標前的一小段，拿得到的部分吻合就算
         return !touchedSinceInsert && !before.isEmpty && text.hasSuffix(before)
+    }
+
+    /// 官方用來分辨輸入框的編號。宣告是一定有值，但系統內部可能是空的，直接讀會閃退。
+    private var documentID: UUID? {
+        let name = NSSelectorFromString("documentIdentifier")
+        guard let proxy = textDocumentProxy as? NSObject, proxy.responds(to: name) else { return nil }
+        return proxy.perform(name)?.takeUnretainedValue() as? UUID
+    }
+
+    /// 只比字母、數字和漢字：有些 App 會自己改空白或標點。
+    private func letters(_ text: String) -> String { text.filter { $0.isLetter || $0.isNumber } }
+
+    private func sameDocument() -> Bool {
+        guard let id = documentID, let document, id != document else { return true }
+        // 編號變了，但我們剛寫的字還在游標前：是同一個輸入框
+        let mine = letters([insertedRefined, insertedTranscript, insertedPartial].first { !$0.isEmpty } ?? "")
+        guard mine.count >= 2, letters(textDocumentProxy.documentContextBeforeInput ?? "").hasSuffix(mine) else { return false }
+        self.document = id
+        return true
+    }
+
+    private enum Place { case here, unsure, left }
+
+    /// 還在開始說話的那個位置嗎？同一個 App 換對話時，輸入框編號可能不變，所以也看游標前的文字。
+    /// 剛插入的字要一下子才讀得到，對不上時先停止寫字，超過 1 秒才算離開。
+    private func place() -> Place {
+        guard sameDocument() else { return .left }
+        let text = textDocumentProxy.documentContextBeforeInput ?? ""
+        // 逐字稿插入之後，換整理版前自己會再確認
+        guard insertedTranscript.isEmpty else {
+            if text.hasSuffix(insertedTranscript) { seesText = true }
+            return .here
+        }
+        let now = uptime
+        if insertedPartial.isEmpty, isRecording, Date().timeIntervalSince1970 - startedAt < 0.5 {
+            anchor = text   // 鍵盤剛打開時，系統可能還沒把文字送來
+            return .here
+        }
+        let before = letters(text), expected = letters(anchor + insertedPartial)
+        let length = min(before.count, expected.count)
+        let matches = length > 0 ? before.suffix(length) == expected.suffix(length) : before.isEmpty == expected.isEmpty
+        if matches {
+            if length > 0 { seesText = true }
+            mismatchSince = nil
+            return .here
+        }
+        // 有些 App 從不提供文字，這時只能靠編號
+        guard seesText || expected.isEmpty else { return .here }
+        let since = mismatchSince ?? now
+        mismatchSince = since
+        return now - since > 1 ? .left : .unsure
     }
 
     private func undoTapped() {
@@ -269,6 +384,9 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - 狀態同步（先貼後換）
 
     private func refreshFromState() {
+        guard isShowing else { return }
+        // 鍵盤被系統暫停過：主 App 早就當作離開而停了，回來也不補貼
+        if isRecording || isWaiting, uptime - SharedStore.keyboardBeat > RecordingLimit.keyboard { leave() }
         let s = SharedStore.loadState()
         applyLateRefined()
         guard isRecording || isWaiting else {
@@ -302,6 +420,11 @@ final class KeyboardViewController: UIInputViewController {
         }
         if isRecording {
             panel.render(.recording(seconds: Int(now - startedAt), quiet: now - lastHeardAt > 3))
+        }
+        switch place() {
+        case .left: leave(); return
+        case .unsure: return
+        case .here: break
         }
         guard !activeSessionID.isEmpty, s.sessionID == activeSessionID else { return }
 
@@ -359,7 +482,10 @@ final class KeyboardViewController: UIInputViewController {
             guard cursorFollows(old) else { return }
             deleteBackward(count: old.count)
             textDocumentProxy.insertText(late[1] + after)
+            let oldTrail = trail.map(\.text).joined()
             trail[index] = (session: "", text: late[1])
+            if anchor.hasSuffix(oldTrail) { anchor.removeLast(oldTrail.count) }
+            anchor += trail.map(\.text).joined()
         }
     }
 

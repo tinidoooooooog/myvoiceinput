@@ -2,6 +2,7 @@ import AppIntents
 import Foundation
 
 /// 動作按鈕入口：開啟 App 並開始錄音，結果複製到剪貼簿。
+/// openAppWhenRun 會先把 App 帶到前景，所以離開 App 或鎖定螢幕時和 App 內錄音一樣會停。
 /// 在「設定 → 動作按鈕」或捷徑 App 裡選「語音輸入」即可綁定。
 struct StartDictationIntent: AppIntent {
     static var title: LocalizedStringResource = "語音輸入"
@@ -10,12 +11,11 @@ struct StartDictationIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        Shared.defaults.set(true, forKey: Shared.Key.clipboardMode)
         let engine = RecordingEngine.shared
         if engine.isRecording {
-            engine.endDictation()
+            engine.endDictation(copies: true)
         } else {
-            engine.beginDictation()
+            engine.beginDictation(source: .action)
         }
         return .result()
     }

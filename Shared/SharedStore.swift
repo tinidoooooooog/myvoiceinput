@@ -10,6 +10,8 @@ enum Shared {
     enum Notify {
         static let startDictation = "com.chechangche.voiceinput.start"
         static let stopDictation  = "com.chechangche.voiceinput.stop"
+        /// 鍵盤已經離開那個輸入框：收鍵盤、換輸入法、換 App 或換到別的輸入框
+        static let leaveDictation = "com.chechangche.voiceinput.leave"
         static let stateChanged   = "com.chechangche.voiceinput.state"
     }
 
@@ -19,11 +21,17 @@ enum Shared {
         static let vocabulary    = "vocabulary"           // [String]
         static let historyJSON   = "history"
         static let inputContext  = "inputContext"         // InputContext，取用一次就刪
-        static let clipboardMode = "clipboardMode"        // 動作按鈕模式：結果進剪貼簿
+        static let keyboardBeat  = "keyboardBeat"         // 錄音中鍵盤的報到，開機後秒數
+        static let notice        = "notice"               // 下次看到鍵盤或 App 要說的一句話，看過就刪
         static let lateRefined   = "lateRefined"          // [[sessionID, 整理版]]
         static let audioLevel    = "audioLevel"           // 0...1，錄音時的即時音量
         static let keyboardReady = "keyboardReady"        // 鍵盤曾在完整取用下開啟過
     }
+}
+
+enum RecordingLimit {
+    /// 鍵盤每 0.25 秒報到一次，連續 12 次沒來才算它已經不在，一兩秒的卡頓不會誤停。
+    static let keyboard: TimeInterval = 3
 }
 
 /// 聽寫流程狀態機。主 App 寫、鍵盤讀。
@@ -87,6 +95,19 @@ enum SharedStore {
     static var engineAlive: Bool {
         let t = Shared.defaults.double(forKey: Shared.Key.heartbeat)
         return Date().timeIntervalSince1970 - t < 5
+    }
+
+    /// 錄音中鍵盤一直更新。用開機後秒數，調整時鐘不會誤判。
+    static var keyboardBeat: TimeInterval {
+        get { Shared.defaults.double(forKey: Shared.Key.keyboardBeat) }
+        set { Shared.defaults.set(newValue, forKey: Shared.Key.keyboardBeat) }
+    }
+
+    // MARK: 自動結束的提示
+    static func saveNotice(_ text: String) { Shared.defaults.set(text, forKey: Shared.Key.notice) }
+    static func takeNotice() -> String? {
+        defer { Shared.defaults.removeObject(forKey: Shared.Key.notice) }
+        return Shared.defaults.string(forKey: Shared.Key.notice)
     }
 
     // MARK: 即時音量（主 App 寫、鍵盤的波形讀）

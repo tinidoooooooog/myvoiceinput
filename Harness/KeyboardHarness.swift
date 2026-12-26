@@ -18,19 +18,44 @@ final class HarnessScene: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = HarnessController()
+        window.rootViewController = CommandLine.arguments.contains("-host") ? HostController() : HarnessController()
         window.makeKeyAndVisible()
         self.window = window
     }
 }
 
 private final class KeyboardTextView: UITextView {
-    let keyboard = KeyboardViewController()
-    override var inputViewController: UIInputViewController? { keyboard }
+    var keyboard = KeyboardViewController()
+    var usesKeyboard = true
+    override var inputViewController: UIInputViewController? { usesKeyboard ? keyboard : nil }
+}
+
+/// 給 LifecycleUITests 當「別的 App」：兩個輸入框，加上在同一個輸入框換對話。
+final class HostController: UIViewController {
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        let fields = ["A", "B"].map { name in
+            let field = UITextField()
+            field.accessibilityIdentifier = name
+            field.placeholder = name
+            field.borderStyle = .roundedRect
+            return field
+        }
+        let next = UIButton(type: .system, primaryAction: UIAction(title: "換對話") { _ in fields[0].text = "別的對話" })
+        let done = UIButton(type: .system, primaryAction: UIAction(title: "收鍵盤") { [weak self] _ in self?.view.endEditing(true) })
+        let stack = UIStackView(arrangedSubviews: fields + [next, done])
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.frame = CGRect(x: 16, y: 80, width: 340, height: 240)
+        stack.distribution = .fillEqually
+        view.addSubview(stack)
+    }
 }
 
 final class HarnessController: UIViewController {
     private let field = KeyboardTextView()
+    private let other = KeyboardTextView()   // 另一個輸入框，用同一個鍵盤
     private var results: [String] = []
     private var state = DictationState()
 
@@ -45,6 +70,10 @@ final class HarnessController: UIViewController {
         field.font = .preferredFont(forTextStyle: .title3)
         field.backgroundColor = .secondarySystemBackground
         view.addSubview(field)
+        other.keyboard = field.keyboard
+        other.frame = CGRect(x: 16, y: 250, width: 340, height: 60)
+        other.backgroundColor = .secondarySystemBackground
+        view.addSubview(other)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -107,6 +136,7 @@ final class HarnessController: UIViewController {
 
         await keyboardFollowUps()
         await engineTests()
+        await leavingTests()
 
         let failed = results.contains { $0.hasPrefix("FAIL") }
         results.append(failed ? "RESULT FAIL" : "RESULT PASS")
@@ -236,6 +266,255 @@ final class HarnessController: UIViewController {
         checkEngine("連講兩句，兩句都進歷史",
                     SharedStore.loadHistory().contains { $0.refined == "整理：明天下午三點開會記得帶電腦（慢）" }
                     && SharedStore.lateRefined.contains([first, "整理：明天下午三點開會記得帶電腦（慢）"]))
+    }
+
+    // MARK: - 離開就停：真的鍵盤＋真的引擎，麥克風一直有聲音進來
+
+    private let head = "明天下午三點"
+    private let full = "明天下午三點開會記得帶電腦"
+    private let endedNotice = "已自動結束，內容在歷史紀錄"
+    private var panel: KeyboardPanelView? { find(KeyboardPanelView.self) }
+
+    private func received() async -> Int {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/received")!)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return -1 }
+        return Int(String(decoding: data, as: UTF8.self)) ?? -1
+    }
+
+    private func resetForTalk(asr: String, llm: String?) {
+        use(asr: asr, llm: llm)
+        SharedStore.clearHistory()
+        _ = SharedStore.takeNotice()
+        field.text = before
+        field.selectedRange = NSRange(location: (before as NSString).length, length: 0)
+        other.text = "別的對話"
+    }
+
+    /// 用真的鍵盤開始說話，等即時文字出現在輸入框
+    private func talk(_ asr: String = "tail", llm: String? = nil, shows text: String? = nil) async {
+        resetForTalk(asr: asr, llm: llm)
+        field.usesKeyboard = true
+        field.becomeFirstResponder()
+        await wait(1)
+        tapMic()
+        for _ in 0..<40 where field.text != before + (text ?? head) { await wait(0.1) }
+        await wait(0.4)
+        if !engine.isRecording || engine.source != .keyboard || field.text != before + (text ?? head) {
+            check("用鍵盤開始說話（\(asr)）", false)
+        }
+    }
+
+    private func talkInApp(_ source: RecordingEngine.Source, asr: String = "tail") async {
+        field.resignFirstResponder()
+        resetForTalk(asr: asr, llm: nil)
+        engine.beginDictation(source: source)
+        await wait(1)
+    }
+
+    private func finished() async {
+        await until { $0.phase == .refined || $0.phase == .error || ($0.phase == .transcript && !Settings.refineEnabled) }
+        await wait(0.6)
+    }
+
+    private var shownNotice: String? {
+        if case .idle(let text) = panel?.screen, text != "點一下開始說話", text != "已自動結束" { return text }
+        return Shared.defaults.string(forKey: Shared.Key.notice)
+    }
+
+    /// 離開之後：時間內停、不再送聲音、內容進歷史、待命還在、別的地方沒被寫字、有提示。
+    private func checkLeft(_ name: String, within limit: Double, field text: String? = nil, notice: String? = nil,
+                           _ leave: () -> Void) async {
+        let start = Date()
+        leave()
+        while engine.isRecording, -start.timeIntervalSinceNow < limit + 3 { await wait(0.02) }
+        let took = -start.timeIntervalSinceNow
+        await finished()
+        let sent = await received()
+        await wait(1.2)
+        let later = await received()
+        let saved = SharedStore.loadHistory().map(\.transcript)
+        let ok = took <= limit && !engine.isRecording && sent > 0 && sent == later && saved == [full] && engine.standbyOn
+            && field.text == text ?? (before + head) && other.text == "別的對話" && shownNotice == notice ?? endedNotice
+        results.append("\(ok ? "ok  " : "FAIL") \(name)（\(String(format: "%.1f", took)) 秒停）"
+            + (ok ? "" : "｜送出 \(sent)→\(later)｜歷史 \(saved)｜待命 \(engine.standbyOn)｜\(field.text ?? "")｜\(other.text ?? "")｜\(shownNotice ?? "沒有提示")"))
+    }
+
+    private func checkStillRecording(_ name: String, seconds: Double) async {
+        let sent = await received()
+        await wait(seconds)
+        let later = await received()
+        results.append("\(engine.isRecording && later > sent ? "ok  " : "FAIL") \(name)")
+    }
+
+    private func leavingTests() async {
+        let center = NotificationCenter.default
+        note("沒有新的字，預設 60 秒結束", engine.silenceLimit == 60)
+        engine.setStandby(true)
+        let mic = Task.detached {
+            while !Task.isCancelled {
+                RecordingEngine.shared.ingest(Data(count: 1600), loudness: 0.5)
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        defer { mic.cancel() }
+        let idle = await received()
+        await wait(1)
+        let stillIdle = await received()
+        note("待命時的聲音不送出", idle == stillIdle)
+
+        await talk()
+        await checkLeft("收起鍵盤就停", within: 0.5) { self.field.resignFirstResponder() }
+        field.becomeFirstResponder()
+        await wait(1)
+        check("下次打開鍵盤有提示，也不補貼文字", panel?.screen == .idle(endedNotice) && field.text == before + head)
+
+        await talk()
+        await checkLeft("換到別的輸入法就停", within: 0.5) {
+            self.field.usesKeyboard = false
+            self.field.reloadInputViews()
+        }
+
+        await talk()
+        await checkLeft("換到另一個輸入框就停", within: 0.6) { self.other.becomeFirstResponder() }
+
+        await talk()
+        await checkLeft("同一個輸入框換成別的對話就停", within: 2, field: "別的對話的草稿") { self.field.text = "別的對話的草稿" }
+
+        await talk()
+        await checkLeft("訊息送出、輸入框清空就停", within: 2, field: "") { self.field.text = "" }
+
+        await talk()
+        await checkLeft("換 App、回主畫面、鎖定螢幕（鍵盤收到進背景）就停", within: 0.5) {
+            center.post(name: .NSExtensionHostDidEnterBackground, object: nil)
+        }
+        center.post(name: .NSExtensionHostWillEnterForeground, object: nil)
+
+        await talk()
+        center.post(name: .NSExtensionHostWillResignActive, object: nil)
+        center.post(name: UIApplication.willResignActiveNotification, object: nil)
+        await checkStillRecording("鍵盤錄音時拉下控制中心，不會停", seconds: 4)
+        tapMic()
+        await finished()
+        check("之後照常結束並插入", field.text == before + full)
+
+        await keyboardGoneTests()
+        await appLeavingTests(center)
+        await silenceTests()
+        await afterLeavingTests()
+        engine.setStandby(false)
+    }
+
+    private func keyboardGoneTests() async {
+        field.resignFirstResponder()
+        await wait(0.5)
+        resetForTalk(asr: "tail", llm: nil)
+        field.text = before + head
+        // 鍵盤行程不見了：沒有任何通知，只是不再報到
+        engine.startSession(source: .keyboard)
+        for _ in 0..<2 {
+            SharedStore.keyboardBeat = ProcessInfo.processInfo.systemUptime
+            await wait(2)
+        }
+        note("鍵盤卡住 2 秒不會誤停", engine.isRecording)
+        SharedStore.keyboardBeat = ProcessInfo.processInfo.systemUptime
+        await checkLeft("鍵盤被系統關掉、沒送出通知也會停", within: 4) {}
+    }
+
+    private func appLeavingTests(_ center: NotificationCenter) async {
+        for (source, name) in [(RecordingEngine.Source.app, "App 內"), (.action, "動作按鈕")] {
+            await talkInApp(source)
+            field.text = before + head
+            center.post(name: UIApplication.willResignActiveNotification, object: nil)
+            await checkStillRecording("\(name)錄音時只是短暫中斷，不會停", seconds: 1.5)
+            await checkLeft("\(name)錄音時離開 App 就停", within: 0.3) {
+                center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+            }
+            if source == .action { note("動作按鈕的結果有複製", engine.autoCopied && UIPasteboard.general.string == full) }
+        }
+        await talkInApp(.app)
+        field.text = before + head
+        await checkLeft("切到別的分頁就停", within: 0.3) { self.engine.leftApp() }
+
+        await talkInApp(.app)
+        field.text = before + head
+        await checkLeft("來電時停，掛斷後恢復待命", within: 0.3) {
+            for type in [AVAudioSession.InterruptionType.began, .ended] {
+                center.post(name: AVAudioSession.interruptionNotification, object: nil,
+                            userInfo: [AVAudioSessionInterruptionTypeKey: type.rawValue])
+            }
+        }
+    }
+
+    private func silenceTests() async {
+        engine.silenceLimit = 2
+        defer { engine.silenceLimit = 60 }
+        let notice = "太久沒說話，已自動結束，內容在歷史紀錄"
+        await talk()
+        // 人還在原本的輸入框，所以照常插入
+        await checkLeft("鍵盤：一直沒有新的字就結束", within: 2.6, field: before + full, notice: notice) {}
+
+        for (source, name) in [(RecordingEngine.Source.app, "App 內"), (.action, "動作按鈕")] {
+            await talkInApp(source)
+            field.text = before + head
+            await checkLeft("\(name)：一直沒有新的字就結束", within: 2.6, notice: notice) {}
+        }
+
+        await talkInApp(.app, asr: "quiet")
+        await finished()
+        note("完全沒聽到內容也會結束，提示照實說",
+             !engine.isRecording && SharedStore.loadHistory().isEmpty && shownNotice == "太久沒說話，已自動結束，沒聽到內容")
+
+        await talkInApp(.app, asr: "talk")
+        await checkStillRecording("一直有新的字就不會結束", seconds: 4)
+        engine.endDictation()
+        await finished()
+
+        engine.silenceLimit = 3
+        await talkInApp(.app, asr: "cut2")   // 約 2 秒時斷線
+        await wait(3.2)
+        let stillOn = engine.isRecording
+        await finished()
+        let bytes = Int(engine.state.transcript.dropFirst(2)) ?? 0
+        checkEngine("斷線時重新算時間，之後照樣結束且錄音完整", stillOn && !engine.isRecording && bytes > 4 * 32000)
+
+        engine.silenceLimit = 2
+        await talkInApp(.app, asr: "dead")
+        await finished()
+        checkEngine("一直連不上也會結束，錄音補送後進歷史",
+                    !engine.isRecording && SharedStore.loadHistory().first?.transcript.hasPrefix("退回streaming") == true)
+    }
+
+    private func afterLeavingTests() async {
+        await talk()
+        other.becomeFirstResponder()
+        for _ in 0..<50 where engine.isRecording { await wait(0.02) }
+        tapMic()
+        for _ in 0..<40 where other.text != "別的對話" + head { await wait(0.1) }
+        tapMic()
+        await finished()
+        for _ in 0..<50 where SharedStore.loadHistory().count < 2 { await wait(0.1) }
+        check("離開後馬上講下一句，兩句都在，各在各的位置",
+              SharedStore.loadHistory().map(\.transcript) == [full, full] && field.text == before + head
+              && other.text == "別的對話" + full)
+
+        await talk()
+        tapMic()
+        other.becomeFirstResponder()
+        await finished()
+        await wait(0.6)
+        check("按了結束才換輸入框，結果只進歷史",
+              SharedStore.loadHistory().map(\.transcript) == [full] && field.text == before + head
+              && other.text == "別的對話" && shownNotice == "剛才錄的內容在歷史紀錄")
+
+        await talk(llm: "slow")
+        tapMic()
+        for _ in 0..<60 where field.text != before + full { await wait(0.1) }
+        other.becomeFirstResponder()
+        await finished()
+        await wait(0.6)
+        check("整理中換輸入框，整理版只進歷史",
+              SharedStore.loadHistory().first?.refined == "整理：\(full)（慢）" && field.text == before + full && other.text == "別的對話")
     }
 
     private func settingsTests() {
@@ -596,7 +875,7 @@ final class HarnessController: UIViewController {
     }
 
     private func check(_ name: String, _ ok: Bool) {
-        results.append("\(ok ? "ok  " : "FAIL") \(name)\(ok ? "" : "｜實際：\(field.text ?? "")｜\(String(describing: orb?.mode))")")
+        results.append("\(ok ? "ok  " : "FAIL") \(name)\(ok ? "" : "｜實際：\(field.text ?? "")｜\(String(describing: panel?.screen))｜另一個：\(other.text ?? "")｜\(shownNotice ?? "")")")
     }
 
     private func wait(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }

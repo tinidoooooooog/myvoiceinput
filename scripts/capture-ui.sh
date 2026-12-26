@@ -38,18 +38,32 @@ xcrun simctl privacy "$UDID" grant microphone "$HARNESS"
 xcrun simctl launch "$UDID" "$HARNESS" "${LANGUAGE[@]}" >/dev/null
 RESULTS="$(xcrun simctl get_app_container "$UDID" "$HARNESS" data)/Documents/results.txt"
 sleep 6; xcrun simctl io "$UDID" screenshot captures/harness.png
-for _ in $(seq 420); do [ -f "$RESULTS" ] && break; sleep 1; done
+for _ in $(seq 600); do [ -f "$RESULTS" ] && break; sleep 1; done
 cp "$RESULTS" captures/keyboard-results.txt || { echo "::error::鍵盤測試沒有跑完"; exit 1; }
 cat captures/keyboard-results.txt
 # 模擬器能不能真的開降噪只當參考，不影響結果
 sleep 25; cp "${RESULTS%results.txt}microphone.txt" captures/ 2>/dev/null && cat captures/microphone.txt || echo "microphone: 沒有結果"
+
+# 真的操作 App：換 App、鎖定、控制中心、分頁
+ui_tests() {
+  rm -rf "build/$1.xcresult"
+  xcodebuild test-without-building -project VoiceInput.xcodeproj -scheme LifecycleUITests \
+    -destination "id=$UDID" -derivedDataPath build/DerivedData -resultBundlePath "build/$1.xcresult" \
+    -only-testing:"LifecycleUITests/$1" > "captures/$1.log" 2>&1 && local ok=0 || local ok=1
+  xcrun xcresulttool export attachments --path "build/$1.xcresult" --output-path "captures/$1" || true
+  grep -E "^LIFECYCLE|^KEYBOARD|error:|Test Case.*(passed|failed)" "captures/$1.log" | sort -u || true
+  return $ok
+}
+LIFECYCLE=0; ui_tests LifecycleUITests || LIFECYCLE=1
+ui_tests RealKeyboardUITests || true
 grep -q "RESULT PASS" captures/keyboard-results.txt
+[ $LIFECYCLE = 0 ]
 
 open_screen app-first 8   # 第一次啟動較慢，先暖機
 for style in light dark; do
   xcrun simctl ui "$UDID" appearance $style
-  for name in kb-idle kb-recording kb-standby kb-access kb-problem kb-done \
-              app-first app-result app-history app-vocabulary app-settings app-listening app-guide \
+  for name in kb-idle kb-recording kb-standby kb-access kb-problem kb-notice kb-done \
+              app-first app-result app-notice app-history app-vocabulary app-settings app-listening app-guide \
               app-usage app-usage-models app-usage-rates app-usage-clear; do
     shot "$name" "$style-$name"
   done
@@ -59,5 +73,5 @@ xcrun simctl ui "$UDID" appearance light
 record app-demo light-app-demo
 
 xcrun simctl ui "$UDID" content_size accessibility-extra-large
-for name in kb-idle kb-access app-first app-result app-settings app-listening app-usage app-usage-details app-usage-models app-usage-rates app-usage-clear; do shot "$name" "large-$name"; done
+for name in kb-idle kb-access kb-notice app-first app-result app-notice app-settings app-listening app-usage app-usage-details app-usage-models app-usage-rates app-usage-clear; do shot "$name" "large-$name"; done
 xcrun simctl ui "$UDID" content_size large
