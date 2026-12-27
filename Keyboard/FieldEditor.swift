@@ -23,6 +23,9 @@ final class FieldEditor {
     private var offer: Offer?
     /// 正在全刪，這時不接受其他改動
     private(set) var isErasing = false
+    /// 看得到的已經刪掉，還在看前面有沒有更多
+    private(set) var isWatching = false
+    private var edits = 0                  // 每次改動加一；全刪等到一半，使用者做了別的事就停
 
     var canUndo: Bool { !steps.isEmpty && !isErasing }
     var canPutBack: Bool { offer != nil }
@@ -174,12 +177,14 @@ final class FieldEditor {
 
     /// 開始說話，「放回逐字稿」就收起來。
     func dropOffer() {
+        edits += 1
         guard offer != nil else { return }
         offer = nil
         onChange()
     }
 
     private func begin() {
+        edits += 1
         deleting = false
         pastEdge = false
         offer = nil
@@ -239,6 +244,7 @@ final class FieldEditor {
 
     private func tryUndo(until deadline: TimeInterval) {
         guard waitingUndos > 0, let step = steps.last else { return waitingUndos = 0 }
+        edits += 1
         guard matches(step.expected, after: step.after, seen: step.seen) || learn() else {
             guard now < deadline else {
                 clear()
@@ -278,29 +284,56 @@ final class FieldEditor {
 
     // MARK: - 全刪
 
-    /// 先把整篇讀完、對過，才從最後面一次刪掉。讀不到的不刪。
+    /// 看得到的馬上刪，短句一下就清空，也馬上能復原。系統要過一會兒才會給更前面的字，
+    /// 等到了就把剩下的整篇讀完、對過再刪；讀不到的不刪。
     func eraseAll() {
         guard !isErasing else { return }
         if field().selectedText?.isEmpty == false { delete(continuing: false) }
         let joins = deleting && !steps.isEmpty
+        let first = joins ? steps[steps.count - 1].removed : ""
         if !joins { begin() }
-        isErasing = true
-        onChange()
-        let round = round
+        var shown = behind
+        if shown.first == "\u{FFFD}" { shown.removeFirst() }
+        for _ in shown { field().deleteBackward() }
+        if joins { steps.removeLast() }
+        if !(shown + first).isEmpty { push(Step(base: "", removed: shown + first, after: ahead), from: [shown]) }
+        deleting = false
+
+        edits += 1
+        let mine = edits, round = round, nothingYet = shown.isEmpty && !joins
+        if nothingYet, !field().hasText { return }
+        isWatching = true
         Task { @MainActor in
-            let first = joins ? steps[steps.count - 1].removed : ""
-            if joins { _ = await self.settled(0.4) { self.model.hasSuffix($0.before) } }   // 等剛才那兩下生效
-            let (head, tail, complete) = await self.erase { self.round == round }
+            // 使用者已經做了別的事，就停在這裡
+            func wanted() -> Bool { self.edits == mine && self.round == round }
+            let deadline = self.now + 2
+            while !nothingYet, wanted(), self.now < deadline, self.look == Look(before: "", after: "") {
+                try? await Task.sleep(for: .milliseconds(12))
+            }
+            defer { self.isWatching = false }
+            guard wanted() else { return }
+            // 有些 App 不給別行的字，但會說輸入框裡還有字
+            guard nothingYet || self.look != Look(before: "", after: "") || self.field().hasText else { return self.onSaid("已全部刪除") }
+
+            self.isErasing = true
+            self.onChange()
+            _ = await self.settled(2, steady: 12) { _ in true }   // 等剛才刪的真的生效，不能拿刪到一半的樣子往下讀
+            let place = self.look
+            self.travelled = 0
+            let rest = await self.eraseRest(while: wanted)
+            let found = !(rest.head + rest.tail).isEmpty
+            if !found, wanted(), self.look != place {
+                self.field().adjustTextPosition(byCharacterOffset: -self.travelled)
+                _ = await self.settled(0.5) { $0 == place }
+            }
             self.isErasing = false
-            guard self.round == round else { return self.onChange() }
-            self.deleting = false
-            guard !(head + tail).isEmpty || !complete else { return self.onChange() }
-            if joins { self.steps.removeLast() }
-            if !(head + first + tail).isEmpty {
-                self.push(Step(base: self.behind, removed: head + first, tail: tail, after: self.ahead), from: [])
+            guard wanted() else { return self.onChange() }
+            if !(shown + first).isEmpty { self.steps.removeLast() }
+            if found || !(shown + first).isEmpty {
+                self.push(Step(base: self.behind, removed: rest.head + shown + first, tail: rest.tail, after: self.ahead), from: [])
             }
             self.onChange()
-            if complete { self.onSaid("已全部刪除") } else { self.onProblem("有些字讀不到，沒有刪") }
+            if rest.complete { self.onSaid("已全部刪除") } else { self.onProblem("有些字讀不到，沒有刪") }
         }
     }
 
@@ -310,32 +343,6 @@ final class FieldEditor {
     private enum Move { case seen, unsure, wrong }   // unsure：前後看起來都沒變
     private var look: Look { Look(before: behind, after: ahead) }
     private static let blankLines = 6                // 前後都看不到字時，最多往外找幾行
-
-    /// 看得到的先刪，短句馬上就清空；還有剩才去讀看不到的部分。
-    private func erase(while wanted: @escaping () -> Bool) async -> (head: String, tail: String, complete: Bool) {
-        Self.trace = []
-        let start = now
-        var shown = behind
-        if shown.first == "\u{FFFD}" { shown.removeFirst() }
-        for _ in shown { field().deleteBackward() }
-        mark("刪 \(shown.count)", start)
-        _ = await settled(1, steady: 12) { _ in true }   // 等系統真的刪完，不能拿刪到一半的樣子往下讀
-        mark("等完", start)
-        guard wanted() else { return ("", "", false) }
-        if !field().hasText, look == Look(before: "", after: "") { return (shown, "", true) }
-        let place = look
-        travelled = 0
-        let rest = await eraseRest(while: wanted)
-        mark("其餘 \(rest.head.count)+\(rest.tail.count)", start)
-        if (rest.head + rest.tail).isEmpty, look != place, wanted() {
-            field().adjustTextPosition(byCharacterOffset: -travelled)
-            _ = await settled(0.5) { $0 == place }
-        }
-        return (rest.head + shown, rest.tail, rest.complete)
-    }
-
-    static var trace: [String] = []
-    private func mark(_ what: String, _ start: TimeInterval) { Self.trace.append("\(what)@\(Int((now - start) * 1000))") }
 
     /// 走到最後面，往前讀到開頭，再回到最後面，核對過才刪。
     private func eraseRest(while wanted: @escaping () -> Bool) async -> (head: String, tail: String, complete: Bool) {
@@ -370,10 +377,8 @@ final class FieldEditor {
                     return nothing
                 }
             }
-            mark("旁邊", start)
             await goToEnd(while: going)
         }
-        mark("到底", start)
         _ = await settled(0.3, steady: 8) { _ in true }
 
         guard let (read, blank) = await readBack(known: "", while: going) else { return nothing }
@@ -392,7 +397,6 @@ final class FieldEditor {
                 passed = count
             }
         }
-        mark("讀完 \(text.count)", start)
         let whole = Array(text)
         guard !whole.isEmpty, wanted() else { return nothing }
         let rest = String(whole.dropFirst(passed)).utf16.count
@@ -413,7 +417,6 @@ final class FieldEditor {
             let count = min(kept, 200), old = look
             for _ in 0..<count { field().deleteBackward() }
             kept -= count
-            mark("刪到 \(kept)", start)
             let left = String(whole[..<kept])
             let sure = await settled(0.8) { $0 != old && self.fits(left, before: $0.before) }
             guard sure || fits(left, before: behind) else { break }
