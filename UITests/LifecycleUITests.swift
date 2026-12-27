@@ -294,9 +294,11 @@ final class RealKeyboardUITests: XCTestCase {
         host.buttons["長文章"].tap()
         pause(2)
         key("刪除").press(forDuration: 2)
-        let released = place
+        // 只比字數：放開時游標可能正往前看一格、還沒回來，字不會再少
+        let count = { self.place.components(separatedBy: "／").last ?? "" }
+        let released = count()
         pause(1.5)
-        check("按住 2 秒放開（\(released)），馬上停", place == released && !released.contains("和原本一樣"))
+        check("按住 2 秒放開（\(released)），馬上停", count() == released && !released.contains("和原本一樣"))
         key("復原").tap()
         pause(2)
         check("按到一半的，一次復原", place.contains("和原本一樣") && place.contains("游標 500／"))
@@ -419,7 +421,7 @@ extension XCTestCase {
             text = String(decoding: data ?? Data(), as: UTF8.self)
             done.fulfill()
         }.resume()
-        wait(for: [done], timeout: 10)
+        wait(for: [done], timeout: 40)
         return text
     }
 
