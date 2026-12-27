@@ -118,10 +118,10 @@ final class QwenASRClient: NSObject {
     private func sendRunTask() {
         taskID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         var parameters = request.parameters
-        let vocab = SharedStore.vocabulary
-        if !vocab.isEmpty {
+        let words = Spelling.hotWords()
+        if !words.isEmpty {
             // 熱詞物件：詞 -> 權重（1~5，越高越優先）
-            parameters["vocabulary"] = Dictionary(uniqueKeysWithValues: vocab.map { ($0, 4) })
+            parameters["vocabulary"] = Dictionary(uniqueKeysWithValues: words.map { ($0, 4) })
         }
         let msg: [String: Any] = [
             "header": [

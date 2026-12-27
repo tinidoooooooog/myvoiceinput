@@ -58,6 +58,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var reconnects = 0
     private var lastFailure = ""
     private var retrying = false       // 正在用保留的錄音重送，每次最快 10 倍速，15 秒沒有進展就放棄
+    private var heardSoFar = ""   // 即時文字的原文，還沒轉繁體
     private var asrDone = false        // 正式結果到了，或確定不會來
     private var restartAfterDictation = false
 
@@ -382,6 +383,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         retrying = false
         asrDone = false
         autoCopied = false
+        heardSoFar = ""
         refineTask = nil   // 上一句還在整理就讓它跑完，不取消
         var s = DictationState()
         s.phase = .recording
@@ -476,7 +478,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private func finishInBackground() {
         refineTask?.cancel()
         let ending = ending, sid = sessionID, request = request, context = context
-        let partial = state.partialText
+        let partial = heardSoFar
         let pcm = audioQueue.sync { retainedPCM }
         Task { @MainActor in
             func recognize(_ request: ASRRequest) async -> String? {
@@ -486,12 +488,13 @@ final class RecordingEngine: NSObject, ObservableObject {
             }
             var heard = await recognize(request)
             if heard == nil, request != .fallback { heard = await recognize(.fallback) }
-            let text = Self.normalized(heard ?? "").isEmpty ? partial : Self.normalized(heard ?? "")
+            let heardText = Self.trimmed(heard ?? "")
+            let raw = heardText.isEmpty ? partial : heardText, text = Spelling.written(raw)
             guard !text.isEmpty else { return self.close(ending, heard == nil ? .failed : .silent) }
             UsageStore.shared.addSentence(id: sid, seconds: Double(pcm.count) / 32000, heard: true)
             var refined = ""
             if Settings.refineEnabled {
-                refined = (try? await RefineClient.refine(transcript: text, context: context,
+                refined = (try? await RefineClient.refine(transcript: raw, context: context,
                                                           vocabulary: SharedStore.vocabulary) { _ in }) ?? ""
             }
             SharedStore.appendHistory(id: sid, transcript: text, refined: refined.isEmpty ? text : refined)
@@ -510,11 +513,12 @@ final class RecordingEngine: NSObject, ObservableObject {
                       self.state.phase == .recording || self.state.phase == .finalizing else { return }
                 self.lastPartialAt = Date().timeIntervalSince1970
                 var st = self.state
-                let new = text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
+                let new = Spelling.written(text)
                 // 只是補標點不算新的字
                 if new.filter({ $0.isLetter || $0.isNumber }) != st.partialText.filter({ $0.isLetter || $0.isNumber }) {
                     self.lastWordAt = self.uptime
                 }
+                self.heardSoFar = Self.trimmed(text)
                 st.partialText = new
                 self.publish(st)
             }
@@ -610,9 +614,9 @@ final class RecordingEngine: NSObject, ObservableObject {
             } else if self.request != .fallback {
                 self.useFallback()
                 self.resend()
-            } else if !self.state.partialText.isEmpty {
+            } else if !self.heardSoFar.isEmpty {
                 self.asrDone = true
-                self.handleTranscript(self.state.partialText)   // 至少留下已經聽到的
+                self.handleTranscript(self.heardSoFar)   // 至少留下已經聽到的
             } else {
                 self.publishError(self.lastFailure)
             }
@@ -673,10 +677,10 @@ final class RecordingEngine: NSObject, ObservableObject {
         guard sessionID == sid, !retrying, state.phase == .finalizing else { return }
         let now = Date().timeIntervalSince1970
         let quiet = now - max(state.stopAt, lastPartialAt)
-        let heard = !state.partialText.isEmpty
+        let heard = !heardSoFar.isEmpty
         if heard, Settings.refineEnabled, quiet >= 0.8 || waited > 4 {
             // 先送去整理省時間，正式結果到了再更正
-            handleTranscript(state.partialText)
+            handleTranscript(heardSoFar)
         } else if waited > (heard ? 8 : 15) {
             // 真的沒說話時伺服器會回空的結果；等到這時候都沒消息是連線卡住，用錄音重送
             asr?.onError?(ASRFailure(kind: .connection, message: "網路太慢，再說一次"))
@@ -691,29 +695,27 @@ final class RecordingEngine: NSObject, ObservableObject {
         UsageStore.shared.addSentence(id: sessionID, seconds: seconds, heard: heard)
     }
 
-    /// 逐字稿預設繁體：簡轉繁（不改用語，用語交給整理模型）
-    private static func normalized(_ text: String) -> String {
-        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? raw
-    }
+    private static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private func handleFinal(_ transcript: String) {
+    /// heard 一律是辨識服務回傳的原文。畫面、輸入框和歷史用轉好的繁體；交給 AI 整理的是原文，
+    /// 先轉過的話，選錯的字它就看不出原本是什麼了。
+    private func handleFinal(_ heard: String) {
         asrDone = true
-        let text = Self.normalized(transcript)
+        let raw = Self.trimmed(heard), text = Spelling.written(raw)
         if state.phase == .refining, !text.isEmpty, text != state.transcript {
             // 剛才先用即時文字去整理，正式結果比較完整，改用它重新整理
             var s = state
             s.transcript = text
             publish(s)
-            refine(text)
+            refine(raw)
         } else {
-            handleTranscript(text.isEmpty ? state.partialText : text)
+            handleTranscript(raw.isEmpty ? heardSoFar : raw)
         }
     }
 
-    private func handleTranscript(_ transcript: String) {
+    private func handleTranscript(_ heard: String) {
         guard state.phase == .finalizing || state.phase == .recording else { return }
-        let text = Self.normalized(transcript)
+        let raw = Self.trimmed(heard), text = Spelling.written(raw)
         guard !text.isEmpty else {
             asr = nil
             publishError("沒聽到內容，再說一次", .silent)
@@ -733,11 +735,12 @@ final class RecordingEngine: NSObject, ObservableObject {
         }
         s.phase = .refining
         publish(s)
-        refine(text)
+        refine(raw)
     }
 
-    private func refine(_ transcript: String) {
+    private func refine(_ raw: String) {
         let sid = sessionID
+        let transcript = state.transcript   // 整理失敗時留的是這份繁體
         let context = self.context
         let ending = self.ending
         let stopAt = state.stopAt
@@ -747,7 +750,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             var failure = ""
             do {
                 refined = try await RefineClient.refine(
-                    transcript: transcript,
+                    transcript: raw,
                     context: context,
                     vocabulary: SharedStore.vocabulary
                 ) { _ in }

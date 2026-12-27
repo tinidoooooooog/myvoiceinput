@@ -6,6 +6,7 @@ import json
 from aiohttp import web
 
 HEAD = "週五傍晚六點"
+PRAISE = "赞赞，点赞，赞助"  # 服務回傳的是簡體
 drops = 0
 hangs = 0
 cuts = set()
@@ -33,10 +34,12 @@ async def asr(request):
                 break
             if model == "pause" and received == 0:
                 await text("第一句，", end=True)
-            elif received == 0 and live and model not in ("count", "late", "hang", "params", "quiet", "mute"):
+            elif received == 0 and live and model not in ("count", "praise", "praise-slow", "praise-drop", "words", "late", "hang", "params", "quiet", "mute"):
                 await text(HEAD)
             received += len(msg.data)
             total += len(msg.data)
+            if model.startswith("praise"):
+                await text(PRAISE)
             if model == "talk":
                 await text("說" * (received // 16000 + 1))  # 每半秒一個新的字
             if model.startswith("cut") and model not in cuts and received > 64000:
@@ -53,6 +56,7 @@ async def asr(request):
             model = model or "fallback"
             live = payload["parameters"].get("intermediate_result_enabled", False)
             context = "".join(c["text"] for m in payload["input"].get("context", []) for c in m["content"])
+            words = payload["parameters"].get("vocabulary", {})
             summary = f'{payload["parameters"].get("vad_model")}|{live}|{context}'
             if model == "reject":
                 await event("task-failed", error_message="Model not exist.")
@@ -67,6 +71,12 @@ async def asr(request):
             started = True
             await event("task-started")
         elif action == "finish-task":
+            if model == "praise-slow":
+                await asyncio.sleep(2)  # 逼客戶端先拿即時文字去整理
+            if model == "praise-drop" and model not in cuts:
+                cuts.add(model)
+                await ws.close()
+                break
             if model == "drop" and drops == 0:
                 drops += 1
                 await ws.close()
@@ -90,7 +100,8 @@ async def asr(request):
                 await event("task-finished")
                 continue
             final = {"count": f"收到{received}", "params": summary, "cut": f"補送{received}|{summary}", "cut2": f"補送{received}", "cut3": f"補送{received}",
-                     "fallback": f"退回{name[-9:]}{received}|{summary}", "drop": "重送成功", "hang": "重送成功"}.get(model, HEAD + "去接小孩再買牛奶")
+                     "fallback": f"退回{name[-9:]}{received}|{summary}", "drop": "重送成功", "hang": "重送成功",
+                     "praise": PRAISE, "praise-slow": PRAISE, "praise-drop": PRAISE, "words": "|".join(f"{w}{n}" for w, n in sorted(words.items()))}.get(model, HEAD + "去接小孩再買牛奶")
             # 用量是這次任務的累計：中間先回一部分，結束時回全部。其他模型不回，讓客戶端估算
             counted = model == "fallback"
             await text(final, end=True, usage={"duration": 2, "input_tokens": 20, "output_tokens": 5} if counted else None)
@@ -102,14 +113,18 @@ async def chat(request):
     body = await request.json()
     model = body["model"]
     content = body["messages"][-1]["content"]
-    transcript = content.split("【逐字稿】\n")[-1]
+    transcript = content.split("<逐字稿>\n")[1].split("\n</逐字稿>")[0]
     await asyncio.sleep(3 if model == "slow" else 0.6)
     answer = "整理：" + transcript + ("（慢）" if model == "slow" else "")
     reason = "stop"
     if model == "repeat":
-        answer = content.split("上下文，僅供理解語意與專有名詞，不要輸出】…")[1].split("【游標在此】")[0] + transcript
+        answer = content.split("<前文>")[1].split("</前文>")[0] + transcript
     if model == "context":
-        answer = "有前文" if "【游標在此】" in content else "沒有前文"
+        answer = "有前文" if "<前文>" in content else "沒有前文"
+    if model == "answer":
+        answer = "我沒辦法查詢即時資料，建議你打開地圖看看路況再出發。"
+    if model == "rules":
+        answer = body["messages"][0]["content"]
     if model == "length":
         answer, reason = answer[:6], "length"
     print("chat", model, transcript, reason, flush=True)

@@ -42,6 +42,7 @@ final class FieldEditor {
     private var waitingUndos = 0
     private var mismatchSince: TimeInterval?
     private var round = 0                  // 換輸入框就加一，還在跑的全刪會停下來
+    private var lag: TimeInterval = 0.1    // 全刪時，移動游標後多久才讀得到新的文字
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     private static let marks: Set<Character> = ["，", "。", "？"]
@@ -208,15 +209,19 @@ final class FieldEditor {
     func check() {
         guard !isErasing, waitingUndos == 0, now - editedAt > 0.3, let expected = steps.last?.expected ?? offer?.base else { return }
         if matches(expected, after: steps.last?.after ?? offer?.after ?? "", seen: steps.last?.seen) { return mismatchSince = nil }
-        let got = behind
-        if let step = steps.last, step.seen == nil, now - editedAt < 1.2, field().hasText, step.expected.hasSuffix(got),
-           !got.isEmpty || step.expected.hasSuffix("\n") {
-            steps[steps.count - 1].seen = got
-            return
-        }
+        if learn() { return }
         let since = mismatchSince ?? now
         mismatchSince = since
         if now - since > 0.6 { clear() }
+    }
+
+    /// 剛改完，系統只給一小段（常常只有這一句）：記下來，之後拿這個核對。
+    private func learn() -> Bool {
+        let got = behind
+        guard let step = steps.last, step.seen == nil, now - editedAt < 1.2, documentID() == document, field().hasText,
+              step.expected.hasSuffix(got), !got.isEmpty || step.expected.hasSuffix("\n") else { return false }
+        steps[steps.count - 1].seen = got
+        return true
     }
 
     /// 輸入框被別人改過。空的輸入框看不出是不是換了對話，只要不是自己改的就不再復原。
@@ -233,7 +238,7 @@ final class FieldEditor {
 
     private func tryUndo(until deadline: TimeInterval) {
         guard waitingUndos > 0, let step = steps.last else { return waitingUndos = 0 }
-        guard matches(step.expected, after: step.after, seen: step.seen) else {
+        guard matches(step.expected, after: step.after, seen: step.seen) || learn() else {
             guard now < deadline else {
                 clear()
                 return onProblem("文字改過了，沒辦法復原")
@@ -272,9 +277,10 @@ final class FieldEditor {
 
     // MARK: - 全刪
 
-    /// 一段一段讀出來再刪，讀到的都留著。讀不到的不刪。
+    /// 先把整篇讀完、對過，才從最後面一次刪掉。讀不到的不刪。
     func eraseAll() {
         guard !isErasing else { return }
+        if field().selectedText?.isEmpty == false { delete(continuing: false) }
         let joins = deleting && !steps.isEmpty
         if !joins { begin() }
         isErasing = true
@@ -282,7 +288,7 @@ final class FieldEditor {
         let round = round
         Task { @MainActor in
             let first = joins ? steps[steps.count - 1].removed : ""
-            if joins { _ = await self.settled(0.4) { $0 == self.model } }   // 等剛才那兩下生效
+            if joins { _ = await self.settled(0.4) { self.model.hasSuffix($0.before) } }   // 等剛才那兩下生效
             let (head, tail, complete) = await self.erase { self.round == round }
             self.isErasing = false
             guard self.round == round else { return self.onChange() }
@@ -297,82 +303,176 @@ final class FieldEditor {
         }
     }
 
+    /// 系統的行為（在模擬器量的）：剛移動或刪除完，先用手上的片段推測，推測不到就回報沒有字，
+    /// 幾十毫秒後才換成真的。後面的文字只給到這一句，結尾的換行不給。有些 App 連前面也只給這一行。
+    private struct Look: Equatable { var before: String, after: String }
+    private enum Move { case seen, unsure, wrong }   // unsure：前後看起來都沒變
+    private var look: Look { Look(before: behind, after: ahead) }
+    private static let blankLines = 6                // 前後都看不到字時，最多往外找幾行
+
+    /// 走到最後面，往前讀到開頭，再回到最後面，核對過才刪。
     private func erase(while wanted: @escaping () -> Bool) async -> (head: String, tail: String, complete: Bool) {
-        let deadline = now + 12
-        func going() -> Bool { wanted() && now < deadline }
-        var (head, ok) = await eraseBehind(going)
-        var tail = ""
-        while ok, going() {
-            let next = ahead
-            if !next.isEmpty {
-                // 游標移到後面那段的尾端，再從那裡往回刪
-                field().adjustTextPosition(byCharacterOffset: next.utf16.count)
-                guard await settled(0.5, { !$0.isEmpty }) else { ok = false; break }
-                let (text, fine) = await eraseBehind(going)
-                // 有些 App 換位置後才看得到更前面的字，那些屬於游標前
-                if text.hasSuffix(next) {
-                    tail += next
-                    head = text.dropLast(next.count) + head
-                } else {
-                    tail += text
+        let nothing = ("", "", false)
+        let start = now
+        let going = { wanted() && self.now - start < 20 }
+        guard field().hasText else { return ("", "", true) }
+        lag = 0.1
+
+        // 記住游標旁邊的文字，之後才知道要放回哪裡
+        var beside = look, stepped = false
+        let atEnd: Bool
+        if beside.after.isEmpty, let last = beside.before.last, last != "\n" {
+            stepped = await step(1)
+            atEnd = !stepped
+        } else {
+            atEnd = false
+        }
+        if !atEnd {
+            if stepped { beside = look }
+            guard let near = await readBack(known: beside.after, enough: 80, while: going) else { return nothing }
+            if !near.text.isEmpty { beside.before = near.text }
+            if near.text.isEmpty, beside == Look(before: "", after: "") {
+                // 前面看不到，後面也往外找幾行；還是沒有就是這個 App 不給文字，走回去、不刪
+                var tries = 0, found = false
+                while !found, tries < Self.blankLines * 2 {
+                    tries += 1
+                    found = await move(1) == .seen
                 }
-                ok = fine
-            } else if field().hasText {
-                // 有些 App 在空行的開頭看不到前後的換行：移動一格讀出來再刪
-                if let hidden = await characterBehind() {
-                    field().deleteBackward()
-                    head = String(hidden) + head
-                    _ = await settled(0.3) { !$0.isEmpty }
-                    let (text, fine) = await eraseBehind(going)
-                    head = text + head
-                    ok = fine
-                } else {
-                    field().adjustTextPosition(byCharacterOffset: 1)
-                    guard await settled(0.3, { !$0.isEmpty }) else { ok = false; break }
-                    let (text, fine) = await eraseBehind(going)
-                    tail += text
-                    ok = fine
+                guard found else {
+                    field().adjustTextPosition(byCharacterOffset: -Self.blankLines)
+                    return nothing
                 }
-            } else {
-                return (head, tail, true)
+            }
+            await goToEnd(while: going)
+        }
+        _ = await settled(0.3, steady: 8) { _ in true }
+
+        guard let (read, blank) = await readBack(known: "", while: going) else { return nothing }
+        var text = read, passed = 0
+        if blank, wanted() {
+            // 開頭可能有幾行看不到的空行：往後數到有字的地方，才知道有幾個換行
+            var count = 0, found = false
+            while !found, count < Self.blankLines * 2 {
+                count += 1
+                found = await move(1) == .seen
+            }
+            if found {
+                _ = await settled(0.05) { !$0.before.isEmpty }
+                let breaks = (behind.last ?? "\n") == "\n" ? count : count - 1
+                text = String(repeating: "\n", count: max(0, breaks - text.prefix { $0 == "\n" }.count)) + text
+                passed = count
             }
         }
-        return (head, tail, false)
-    }
+        let whole = Array(text)
+        guard !whole.isEmpty, wanted() else { return nothing }
+        let rest = String(whole.dropFirst(passed)).utf16.count
+        if rest > 0 { _ = await move(rest) { self.fits(text, before: $0.before) } }
+        guard await settled(0.5, steady: 3, { self.fits(text, before: $0.before) }), wanted() else { return nothing }
 
-    /// 刪到游標前讀不到東西為止。回傳刪掉的字，以及過程有沒有對不上。
-    private func eraseBehind(_ going: @escaping () -> Bool) async -> (String, Bool) {
-        var erased = ""
-        while going() {
-            let seen = behind
-            guard !seen.isEmpty else { return (erased, true) }
-            // 留幾個字不刪：下一次讀的時候對得上，才知道剛才刪的就是讀到的那些
-            let count = seen.count > 16 ? min(seen.count - 8, 200) : seen.count
-            let kept = String(seen.dropLast(count).suffix(8))
-            for _ in 0..<count { field().deleteBackward() }
-            erased = seen.suffix(count) + erased
-            guard await settled(0.8, steady: Set(kept).count < 3 ? 6 : 1, { $0 != seen && $0.hasSuffix(kept) }) else { return (erased, false) }
+        var place = whole.count
+        if !atEnd, let found = (0...whole.count).reversed().first(where: {
+            // 先比緊鄰的那個字，長文章才不會比太久
+            ($0 == 0 ? beside.before.isEmpty : beside.before.isEmpty || whole[$0 - 1] == beside.before.last)
+            && fits(String(whole[..<$0].suffix(400)), before: beside.before) && fits(String(whole[$0...].prefix(400)), after: beside.after)
+        }) {
+            place = max(0, stepped ? found - 1 : found)
         }
-        return (erased, false)
+
+        var kept = whole.count
+        while kept > 0, wanted() {
+            let count = min(kept, 200), old = look
+            for _ in 0..<count { field().deleteBackward() }
+            kept -= count
+            let left = String(whole[..<kept])
+            let sure = await settled(0.8) { $0 != old && self.fits(left, before: $0.before) }
+            guard sure || fits(left, before: behind) else { break }
+        }
+        let deadline = now + 1
+        while kept == 0, field().hasText, now < deadline { try? await Task.sleep(for: .milliseconds(12)) }
+        let cut = max(place, kept)
+        return (String(whole[min(place, kept)..<place]), String(whole[cut...]), kept == 0 && !field().hasText)
     }
 
-    /// 游標前那一個字；移過去從後面讀，讀完移回來。
-    private func characterBehind() async -> Character? {
-        let old = ahead
-        field().adjustTextPosition(byCharacterOffset: -1)
-        guard await settled(0.3, { _ in self.ahead != old }), let found = ahead.first else { return nil }
-        field().adjustTextPosition(byCharacterOffset: 1)
-        _ = await settled(0.3) { _ in self.ahead == old }
-        return found
+    /// 往前一直讀到開頭，只移動游標。blank 是開頭前面可能還有看不到的空行。
+    private func readBack(known: String, enough: Int = .max, while going: () -> Bool) async -> (text: String, blank: Bool)? {
+        var text = ""
+        while going(), text.count < enough {
+            if behind.isEmpty { _ = await settled(max(0.2, lag * 4)) { !$0.before.isEmpty } }
+            var near = behind
+            if near.first == "\u{FFFD}" { near.removeFirst() }   // 剛好切在表情符號中間，留給下一段
+            if !near.isEmpty {
+                text = near + text
+                let whole = String(text.prefix(400)) + (text.count < 400 ? known : "")
+                let result = await move(-near.utf16.count) { self.fits(whole, after: $0.after) }
+                guard result != .wrong, fits(whole, after: ahead) else { return nil }
+                continue
+            }
+            let blind = ahead.isEmpty || ahead.first == "\n"
+            var steps = 0, result = Move.unsure
+            while result == .unsure, steps < (blind ? Self.blankLines : 1) {
+                steps += 1
+                result = await move(-1)
+            }
+            if result == .unsure { return (text, blind) }
+            _ = await settled(0.05) { !$0.after.isEmpty }
+            text = String(ahead.first ?? "\n") + String(repeating: "\n", count: steps - 1) + text
+        }
+        return (text, false)
     }
 
-    /// 等游標前的文字符合條件，而且接下來還是一樣，才算系統更新完了。
-    /// steady 是要再看幾次；整串都是同一個字時，刪到一半看起來也一樣，要多等一下。
-    private func settled(_ limit: TimeInterval, steady: Int = 1, _ wanted: (String) -> Bool) async -> Bool {
+    /// 大步往後走；走過頭有的 App 停在最後，有的不動，所以越走越小步，直到一格也走不動。
+    private func goToEnd(while going: () -> Bool) async {
+        var jump = 200, blanks = 0
+        while going() {
+            let seen = look, near = seen.after.utf16.count
+            if near > 0 || blanks == 0 && jump > 1 {
+                if await step(max(near, jump)) { continue }
+                if near > 0, jump <= near { return }
+            }
+            if await step(1) {
+                jump = max(1, jump / 10)
+                blanks = 0
+                continue
+            }
+            blanks += 1
+            let blind = seen.before.isEmpty || seen.before.last == "\n"
+            if blanks >= (blind ? Self.blankLines : 1) { return }
+        }
+    }
+
+    /// 走一步，等畫面真的停下來，回傳有沒有動。
+    private func step(_ offset: Int) async -> Bool {
+        let old = look
+        field().adjustTextPosition(byCharacterOffset: offset)
+        if await settled(min(0.5, max(0.15, lag * 4)), { $0 != old }) { _ = await settled(0.4, steady: 9) { _ in true } }
+        return look != old
+    }
+
+    private func move(_ offset: Int, _ fine: (Look) -> Bool = { _ in true }) async -> Move {
+        let old = look, start = now
+        field().adjustTextPosition(byCharacterOffset: offset)
+        if await settled(min(0.5, max(0.15, lag * 4)), { $0 != old && fine($0) }) {
+            lag = now - start
+            return .seen
+        }
+        return look == old ? .unsure : .wrong
+    }
+
+    /// 讀到的和已知的文字接得上：看得到的部分一樣；什麼都看不到，就只能是隔著換行。
+    private func fits(_ known: String, before got: String) -> Bool {
+        got.isEmpty ? known.isEmpty || known.last == "\n" : !known.isEmpty && (known.hasSuffix(got) || got.hasSuffix(known))
+    }
+
+    private func fits(_ known: String, after got: String) -> Bool {
+        got.isEmpty ? known.isEmpty || known.first == "\n" : !known.isEmpty && (known.hasPrefix(got) || got.hasPrefix(known))
+    }
+
+    /// 等看到的文字符合條件，而且接下來 steady 次都一樣，才算系統更新完了。
+    private func settled(_ limit: TimeInterval, steady: Int = 1, _ wanted: (Look) -> Bool) async -> Bool {
         let deadline = now + limit
-        var last: String?, repeats = 0
+        var last: Look?, repeats = 0
         while true {
-            let got = behind
+            let got = look
             if wanted(got) {
                 repeats = got == last ? repeats + 1 : 0
                 if repeats >= steady { return true }

@@ -249,6 +249,7 @@ final class HarnessController: UIViewController {
         await strictFieldTests()
         if CommandLine.arguments.contains("-quick") {
             quickSetup()
+            await vocabularyTests()
             await quickDirectTests()
         } else {
             await engineTests()
@@ -655,8 +656,17 @@ final class HarnessController: UIViewController {
     /// 按下到真的開始收音要多久；動畫同時在跑。
     private func directStartTest() async {
         resetForTalk(asr: "tail", llm: nil)
-        var times: [Int] = []
+        var times: [Int] = [], alone: [Int] = []
         for _ in 0..<5 {
+            // 同一顆麥克風，沒有動畫、不經過鍵盤要多久，拿來比
+            await wait(1.2)
+            var open = false
+            let plain = CACurrentMediaTime()
+            microphone.open(in: field.keyboard.view, noiseReduction: Settings.noiseReduction) { _ in open = true }
+            while !open, CACurrentMediaTime() - plain < 5 { await wait(0.005) }
+            alone.append(Int((CACurrentMediaTime() - plain) * 1000))
+            await wait(0.3)
+            microphone.close()
             await wait(1.2)
             let start = CACurrentMediaTime()
             tapMic()
@@ -667,7 +677,8 @@ final class HarnessController: UIViewController {
             await finished()
             _ = SharedStore.takeNotice()
         }
-        note("按下到開始收音（鍵盤直接錄音，動畫同時在跑）：\(times) 毫秒", times.dropFirst().allSatisfy { $0 < 1000 })
+        let slower = times.sorted()[2] - alone.sorted()[2]
+        note("按下到開始收音：有動畫 \(times) 毫秒，只開麥克風 \(alone) 毫秒，中位數差 \(slower)", slower < 150)
         SharedStore.clearHistory()
         field.text = before
         await wait(1.2)
@@ -695,6 +706,7 @@ final class HarnessController: UIViewController {
 
         await recognitionTests()
         await contextTests()
+        await vocabularyTests()
         await noiseTests()
         await usageTests()
         Settings.asrModel = Settings.defaultASRModel
@@ -1364,6 +1376,100 @@ final class HarnessController: UIViewController {
         await until { $0.phase == .transcript || $0.phase == .error }
         checkEngine("講到一半斷線，接回來補送並帶同一份前文",
                     ["補送169600", "補送160000"].contains { engine.state.transcript == $0 + "|near_meeting_16k|True|約在陳宥睿家" })
+    }
+
+    /// 詞彙表的寫法，不用伺服器就能看的部分。
+    private func spellingTests() {
+        for (heard, words, wanted) in [
+            ("赞赞", ["讚讚"], "讚讚"), ("赞赞", [], "讚讚"), ("点赞", [], "點讚"), ("贊", [], "讚"),
+            ("赞助，赞成，赞同，赞许，参赞", [], "贊助，贊成，贊同，贊許，參贊"), ("称赞同学", [], "稱讚同學"),
+            ("陈宥睿说今天天气很好", ["百煉"], "陳宥睿說今天天氣很好"),
+            ("台北出发", ["臺北"], "臺北出發"),
+            ("赞助赞助商", ["讚助"], "讚助讚助商"), ("里长伯的里长办公室", ["里長", "裡長伯"], "裡長伯的里長辦公室"),
+            ("赞赞😀Qwen赞赞赞", ["讚讚"], "讚讚😀Qwen讚讚讚"), ("", ["讚讚"], ""),
+        ] as [(String, [String], String)] {
+            let got = Spelling.written(heard, vocabulary: words)
+            checkEngine("「\(heard)」詞彙 \(words) → \(got)", got == wanted && Spelling.written(got, vocabulary: words) == got)
+        }
+        let system = "赞赞".applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? ""
+        results.append("系統的簡轉繁：赞赞 → \(system)")
+        checkEngine("熱詞附上簡體，一樣的不重複", Spelling.hotWords(["讚讚", "百煉", "Qwen", "讚讚", "赞赞"]) == ["讚讚", "百煉", "Qwen", "赞赞", "百炼"])
+        let many = Spelling.hotWords((0..<1500).map { "讚\($0)" })
+        checkEngine("熱詞最多 2000 個，使用者的寫法都在", many.count == 2000 && many[1499] == "讚1499" && many[1500] == "赞0")
+        let start = CACurrentMediaTime()
+        _ = Spelling.written(String(repeating: "这是一段很长的话", count: 250), vocabulary: (0..<1000).map { "讚\($0)號" })
+        let took = Int((CACurrentMediaTime() - start) * 1000)
+        checkEngine("2000 字配 1000 個詞彙，轉換花 \(took) 毫秒", took < 1000)
+    }
+
+    private func vocabularyTests() async {
+        spellingTests()
+        SharedStore.vocabulary = ["讚讚"]
+        Settings.systemPrompt = "自訂規則"
+        defer {
+            SharedStore.vocabulary = []
+            Settings.systemPrompt = ""
+        }
+        var live = ""
+        await speak(asr: "praise", llm: "rules", ready: { !self.engine.state.partialText.isEmpty }, beforeStop: { live = self.engine.state.partialText })
+        await until { $0.phase == .refined }
+        checkEngine("詞彙：即時文字和正式結果一樣（\(live)）", live == "讚讚，點讚，贊助" && engine.state.transcript == live)
+        checkEngine("自訂整理規則時，後面照樣附上修正錯字的規則", engine.state.refinedText == "自訂規則\n\n" + RefineClient.corrections)
+        Settings.systemPrompt = ""
+
+        // 交給整理的是原文；假模型會把收到的逐字稿原樣寫回來
+        let heard = "赞赞，点赞，赞助", shown = "讚讚，點讚，贊助"
+        for (model, name) in [("praise", "一般"), ("praise-slow", "先拿即時文字去整理"), ("praise-drop", "斷線重送")] {
+            await speak(asr: model, llm: "echo")
+            await until { $0.phase == .refined || $0.phase == .error }
+            checkEngine("\(name)：整理收到的是原文，逐字稿是繁體", engine.state.refinedText == "整理：" + heard && engine.state.transcript == shown)
+        }
+        SharedStore.clearHistory()
+        await speak(asr: "praise-slow", llm: "echo")
+        let first = engine.sessionID
+        engine.startSession()   // 上一句還沒收完就講下一句
+        for _ in 0..<100 where !SharedStore.loadHistory().contains(where: { $0.id == first }) { await wait(0.1) }
+        let saved = SharedStore.loadHistory().first { $0.id == first }
+        engine.endDictation()
+        checkEngine("背後補送：整理收到的是原文，歷史的逐字稿是繁體（\(saved?.transcript ?? "")｜\(saved?.refined ?? "")）",
+                    saved?.transcript == shown && saved?.refined == "整理：" + heard)
+        await until { $0.phase == .refined || $0.phase == .error }
+        await speak(asr: "praise", llm: "length")
+        await until { ($0.phase == .transcript && !$0.errorMessage.isEmpty) || $0.phase == .error }
+        checkEngine("整理失敗，留下的是繁體逐字稿", engine.state.transcript == shown && engine.state.refinedText.isEmpty)
+
+        await speak(asr: "praise", llm: "answer")
+        await until { ($0.phase == .transcript && !$0.errorMessage.isEmpty) || $0.phase == .error }
+        checkEngine("模型沒有整理而是回答，就留繁體逐字稿", engine.state.transcript == shown && engine.state.refinedText.isEmpty
+                    && engine.state.errorMessage.contains("差太多"))
+        for (heard, refined, strays) in [
+            ("现在外面有下雨吗", "我無法得知現在的天氣，建議你打開天氣 App 查詢。", true),
+            ("帮我写一封请假信给老师", "老師您好，我因為身體不舒服，今天想請假一天，謝謝您。", true),
+            ("帮我写一封请假信给老师", "幫我寫一封請假信給老師\n\n老師您好，我今天身體不舒服，想請假一天，請您准假，謝謝。", true),
+            ("我们先去超市买菜然后回家煮晚餐吃完再去散步然后早点睡觉", "提升生活品質，從規律作息開始，讓你每天都充滿活力", true),
+            ("我们先去超市买菜然后回家煮晚餐吃完再去散步然后早点睡觉", "好的", true),
+            ("现在外面有下雨吗", "現在外面有下雨嗎？", false),
+            ("三百五十元下午三点半百分之五十二零二六年十二月", "350元，下午3:30，50%，2026年12月", false),
+            ("嗯嗯嗯嗯那个就是说呃呃呃对对对对对对啊啊啊就是那个好", "好", false),
+            ("明天早上三点啊不对不对是后天下午五点在车站碰面", "後天下午5點在車站碰面", false),
+            ("我们礼拜三开会不对改成礼拜五好了", "我們禮拜五開會", false),
+            ("这个视频的质量跟软件都很好用", "這個影片的品質跟軟體都很好用", false),
+            ("我用派森写程式", "我用 Python 寫程式", false),
+            ("在见", "再見", false), ("赞赞", "讚讚", false), ("OK", "OK", false), ("好", "好的", false),
+        ] as [(String, String, Bool)] {
+            checkEngine("\(strays ? "擋下" : "放行")「\(heard)」→「\(refined.prefix(24))」", RefineGuard.strays(refined, from: heard) == strays)
+        }
+        let long = String(repeating: "今天开会讨论了三个问题然后决定下周再说", count: 150)
+        let began = CACurrentMediaTime()
+        let far = RefineGuard.strays(Spelling.written(long), from: long)
+        checkEngine("將近 3000 字的比對花 \(Int((CACurrentMediaTime() - began) * 1000)) 毫秒", !far)
+
+        let before = "我們約在陳經理的辦公室"
+        checkEngine("簡體原文：整理版重複前文會擋下", RefineClient.repeatsContext(before + "頭髮剪好了", transcript: "头发剪好了", before: before))
+        checkEngine("簡體原文：真的又講一次就不擋", !RefineClient.repeatsContext(before + "見", transcript: "我们约在陈经理的办公室见", before: before))
+        await speak(asr: "words", llm: nil)
+        await until { $0.phase == .transcript }
+        checkEngine("熱詞帶繁體和簡體，權重 4", engine.state.transcript == "讚讚4|讚讚4")
     }
 
     private func contextTests() async {
