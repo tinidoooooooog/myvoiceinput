@@ -1,8 +1,10 @@
 name: UI check
 
 # 編譯主 App 與鍵盤，並在模擬器拍下每個畫面與動畫。不簽名、不用任何 secret、不上傳 TestFlight。
+# PR 貼上 quick-check 標籤時只跑鍵盤編輯、轉場和畫面，開發中用；拿掉標籤會自動跑一次完整檢查，上傳前以完整的為準。
 on:
   pull_request:
+    types: [opened, synchronize, reopened, unlabeled]
   workflow_dispatch:
 
 permissions:
@@ -14,10 +16,12 @@ concurrency:
 
 jobs:
   simulator:
+    name: ${{ contains(github.event.pull_request.labels.*.name, 'quick-check') && 'simulator (quick)' || 'simulator' }}
     runs-on: macos-latest
-    timeout-minutes: 80
+    timeout-minutes: 100
     env:
       BUNDLE: com.chechangche.voiceinput
+      SCOPE: ${{ contains(github.event.pull_request.labels.*.name, 'quick-check') && 'quick' || 'full' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

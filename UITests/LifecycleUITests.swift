@@ -16,7 +16,7 @@ final class LifecycleUITests: XCTestCase {
     private func startInApp(_ screen: String = "app-lifecycle") {
         launch(screen)
         app.buttons["開始說話"].tap()
-        XCTAssertTrue(app.buttons["結束錄音"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["結束說話"].waitForExistence(timeout: 5))
         pause(1.5)
         assertSending("開始後有送出聲音")
     }
@@ -35,7 +35,7 @@ final class LifecycleUITests: XCTestCase {
         app.tabBars.buttons["說話"].tap()
         XCTAssertEqual(app.switches["鍵盤待命"].firstMatch.value as? String, "1", "\(name)：待命被關掉")
         app.tabBars.buttons["歷史"].tap()
-        XCTAssertTrue(app.staticTexts["明天下午三點開會記得帶電腦"].waitForExistence(timeout: 3), "\(name)：歷史沒有內容")
+        XCTAssertTrue(app.staticTexts["週五傍晚六點去接小孩再買牛奶"].waitForExistence(timeout: 3), "\(name)：歷史沒有內容")
         XCTAssertEqual(received(), last, "\(name)：之後又送了聲音")
     }
 
@@ -75,7 +75,7 @@ final class LifecycleUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         pause(1)
         app.activate()
-        XCTAssertTrue(app.buttons["結束錄音"].waitForExistence(timeout: 3), "控制中心：被誤停")
+        XCTAssertTrue(app.buttons["結束說話"].waitForExistence(timeout: 3), "控制中心：被誤停")
     }
 
     func testNotificationCenter() {
@@ -88,7 +88,7 @@ final class LifecycleUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         pause(1)
         app.activate()
-        XCTAssertTrue(app.buttons["結束錄音"].waitForExistence(timeout: 3), "通知中心：被誤停")
+        XCTAssertTrue(app.buttons["結束說話"].waitForExistence(timeout: 3), "通知中心：被誤停")
     }
 
     func testSystemAlert() {
@@ -98,7 +98,7 @@ final class LifecycleUITests: XCTestCase {
         pause(1)
         assertSending("系統提示出現時應該繼續錄")
         springboard.alerts.buttons.element(boundBy: 1).tap()
-        XCTAssertTrue(app.buttons["結束錄音"].waitForExistence(timeout: 3), "系統提示：被誤停")
+        XCTAssertTrue(app.buttons["結束說話"].waitForExistence(timeout: 3), "系統提示：被誤停")
     }
 }
 
@@ -107,7 +107,7 @@ final class RealKeyboardUITests: XCTestCase {
     private let app = XCUIApplication(bundleIdentifier: "com.chechangche.voiceinput")
     private let host = XCUIApplication(bundleIdentifier: "com.chechangche.voiceinput.harness")
     private let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-    private let head = "明天下午三點"
+    private let head = "週五傍晚六點"
 
     private var fieldA: XCUIElement { host.textFields["A"] }
     private var fieldB: XCUIElement { host.textFields["B"] }
@@ -132,7 +132,10 @@ final class RealKeyboardUITests: XCTestCase {
 
     private func enableKeyboard() {
         settings.launch()
-        ["General", "Keyboard", "KEYBOARDS", "Add New Keyboard", "免拍字"].forEach(tapRow)
+        ["General", "Keyboard", "KEYBOARDS"].forEach(tapRow)
+        // 前一個測試加過了
+        if settings.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "免拍字")).firstMatch.exists { return }
+        ["Add New Keyboard", "免拍字"].forEach(tapRow)
         picture("加入鍵盤")
         tapRow("免拍字")
         let access = settings.switches.firstMatch
@@ -228,8 +231,95 @@ final class RealKeyboardUITests: XCTestCase {
         app.tabBars.buttons["歷史"].tap()
         pause(1)
         picture("歷史")
-        print("KEYBOARD 歷史 \(app.staticTexts.matching(identifier: "明天下午三點開會記得帶電腦").count) 筆")
+        print("KEYBOARD 歷史 \(app.staticTexts.matching(identifier: "週五傍晚六點去接小孩再買牛奶").count) 筆")
         directRecording()
+    }
+
+    private func key(_ label: String) -> XCUIElement {
+        host.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+    private var article: XCUIElement { host.textViews["C"] }
+    private var place: String { host.staticTexts["place"].label }
+
+    private func check(_ name: String, _ ok: Bool) {
+        print("KEYBOARD \(ok ? "ok" : "FAIL") \(name)：\(place)，C=\(String(value(article).suffix(24)))")
+        if !ok { picture(name) }
+        XCTAssertTrue(ok, name)
+    }
+
+    /// 真的鍵盤擴充裡，刪除和復原對別的 App 有沒有效。
+    func testEditing() {
+        continueAfterFailure = false
+        enableKeyboard()
+        host.launchArguments = ["-host"]
+        host.launch()
+        showKeyboard()
+        continueAfterFailure = true
+        host.buttons["短句"].tap()
+        pause(2)
+        picture("編輯-待命")
+
+        key("刪除").tap()
+        pause(1)
+        check("點一下刪一字", value(article) == "早安今天")
+        key("復原").tap()
+        pause(1)
+        check("刪字復原", value(article) == "早安今天好")
+        key("刪除").tap(withNumberOfTaps: 3, numberOfTouches: 1)
+        pause(1.5)
+        check("連點三下刪三字", value(article) == "早安")
+        key("復原").tap()
+        pause(1)
+        check("連點三下復原", value(article) == "早安今天好")
+        key("逗號").tap()
+        pause(0.6)
+        key("句號").tap()
+        pause(1)
+        check("標點替換", value(article) == "早安今天好。")
+        key("換行").tap()
+        pause(1)
+        key("復原").tap()
+        pause(1)
+        check("換行復原", value(article) == "早安今天好。")
+        key("刪除").doubleTap()
+        pause(2)
+        check("連點兩下全刪", value(article) == "")
+        picture("編輯-全刪")
+        key("復原").tap()
+        pause(1)
+        check("全刪復原", value(article) == "早安今天好。")
+
+        host.buttons["長文章"].tap()
+        pause(2)
+        key("刪除").doubleTap()
+        let start = Date()
+        while !place.contains("／0 字"), -start.timeIntervalSinceNow < 15 { pause(0.2) }
+        print("KEYBOARD 長文章全刪花 \(String(format: "%.1f", -start.timeIntervalSinceNow)) 秒")
+        check("長文章、游標在中間，全刪", place.contains("／0 字"))
+        pause(1)
+        key("復原").tap()
+        pause(2)
+        check("長文章復原，一字不差", place.contains("和原本一樣"))
+        check("長文章復原，游標回到原處", place.contains("游標 500／"))
+        key("刪除").press(forDuration: 2)
+        pause(1)
+        check("按住連續刪", !place.contains("和原本一樣"))
+        key("復原").tap()
+        pause(2)
+        check("按住連續刪，一次復原", place.contains("和原本一樣"))
+
+        key("逗號").tap()
+        pause(1)
+        fieldA.tap()
+        pause(2)
+        check("換輸入框後復原鍵是灰的", !key("復原").isEnabled && value(fieldA) == "A")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        pause(2)
+        picture("編輯-橫向")
+        XCUIDevice.shared.orientation = .portrait
+        pause(1)
+        print("KEYBOARD 記憶體，編輯後：\(server("memory"))")
     }
 
     /// 重新打開鍵盤，而且 A 只剩短短一句，點下去游標一定在最後
@@ -256,9 +346,9 @@ final class RealKeyboardUITests: XCTestCase {
         var text = talk()
         picture("直接錄音-錄音中")
         print("KEYBOARD 記憶體，錄音中：\(server("memory"))")
-        host.buttons["結束錄音"].tap()
+        host.buttons["結束說話"].tap()
         pause(3)
-        checkStopped("直接錄音-按結束", field: text + "開會記得帶電腦")
+        checkStopped("直接錄音-按結束", field: text + "去接小孩再買牛奶")
 
         startOver()
         text = talk()

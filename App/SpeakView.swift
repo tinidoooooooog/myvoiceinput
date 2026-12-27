@@ -11,7 +11,6 @@ struct SpeakView: View {
     @State private var keyboardReady = Shared.defaults.bool(forKey: Shared.Key.keyboardReady)
     @State private var keyboardRecording = Settings.keyboardRecording
     @State private var showsKeyboardGuide = false
-    @State private var stampedSession = ""
     @State private var copied = false
 
     private var micReady: Bool { engine.micPermission == .granted }
@@ -42,16 +41,11 @@ struct SpeakView: View {
             if new == .active { refresh() } else if new == .background { cameFromKeyboard = false }
         }
         .onChange(of: phase) { copied = false }
-        .task(id: finishedSession) {
-            guard let finishedSession else { return }
-            try? await Task.sleep(for: .seconds(1.1))
-            if !Task.isCancelled { stampedSession = finishedSession }
-        }
         .sensoryFeedback(.success, trigger: finishedSession) { _, new in new != nil }
         .sensoryFeedback(.impact, trigger: engine.isRecording)
     }
 
-    /// 剛完成的那一次；蓋完印就不再顯示。
+    /// 剛完成的那一次，完成時震動一下。
     private var finishedSession: String? {
         phase == .refined || (phase == .transcript && !Settings.refineEnabled) ? engine.state.sessionID : nil
     }
@@ -67,8 +61,7 @@ struct SpeakView: View {
 
     private var returnCard: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.seal).font(.title2)
-                .accessibilityHidden(true)
+            DoneMark().font(.title2).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("待命已開啟").font(.headline)
                 Text("點左上角回到剛才的 App，就能開始說話。")
@@ -128,8 +121,7 @@ struct SpeakView: View {
         VStack(alignment: .leading, spacing: 14) {
             Group {
                 if phase == .refined {
-                    RefinedText(transcript: engine.state.transcript, refined: engine.state.refinedText)
-                        .id(engine.state.sessionID)
+                    Text(engine.state.refinedText).transition(.opacity)
                 } else {
                     Text(engine.state.transcript.isEmpty ? engine.state.partialText : engine.state.transcript)
                         .foregroundStyle(engine.state.transcript.isEmpty ? .secondary : .primary)
@@ -171,9 +163,9 @@ struct SpeakView: View {
             Label(engine.state.errorMessage, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
             if engine.micPermission == .denied {
-                Button("到「設定」允許麥克風", action: openSystemSettings).buttonStyle(InkButtonStyle())
+                Button("到「設定」允許麥克風", action: openSystemSettings).buttonStyle(MainButtonStyle())
             } else if !hasKey {
-                Button("去填 API Key") { tab = .settings }.buttonStyle(InkButtonStyle())
+                Button("去填 API Key") { tab = .settings }.buttonStyle(MainButtonStyle())
             }
         }
         .font(.subheadline)
@@ -205,100 +197,27 @@ struct SpeakView: View {
 
     // MARK: - 麥克風
 
-    private var orbMode: MicOrbView.Mode {
+    private var talkMode: TalkView.Mode {
         if engine.isRecording { return .recording }
-        if let finishedSession, finishedSession != stampedSession { return .done }
         switch phase {
         case .finalizing, .refining: return .processing
         default: return hasKey ? .idle : .disabled
         }
     }
 
-    private var dockHint: String {
-        switch orbMode {
-        case .recording: return "再點一下結束"
-        case .processing: return phase == .refining ? "整理中" : "聽寫中"
-        case .done: return "整理好了"
-        case .disabled: return "填好 API Key 就能開始"
-        case .idle: return "點一下開始說話"
-        }
-    }
-
     private var dock: some View {
-        VStack(spacing: 0) {
-            MicOrb(mode: orbMode, level: { CGFloat(engine.level) }) {
+        VStack(spacing: 10) {
+            if !hasKey {
+                Text("填好 API Key 就能開始").font(.subheadline)
+            }
+            TalkButton(mode: talkMode, level: { CGFloat(engine.level) }) {
                 if engine.isRecording { engine.endDictation() } else { engine.beginDictation() }
             }
-            .frame(height: 164)
-            Text(dockHint)
-                .font(.subheadline)
-                .contentTransition(.opacity)
-                .animation(.easeOut(duration: 0.2), value: dockHint)
-                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                // 膠囊比圓矮，待命時提示字往上貼近
-                .offset(y: engine.isRecording ? 8 : -38)
-                .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.8), value: engine.isRecording)
+            .frame(height: 168)
         }
-        .padding(.bottom, 24)
-        .frame(maxWidth: .infinity)
-        .background {
-            LinearGradient(colors: [Color(uiColor: .systemBackground).opacity(0), Color(uiColor: .systemBackground)],
-                           startPoint: .top, endPoint: .center)
-                .ignoresSafeArea()
-        }
-    }
-}
-
-/// 整理完成時先把被刪掉的字劃掉，再收成乾淨的版本，讓人看到它改了什麼。
-struct RefinedText: View {
-    let transcript: String
-    let refined: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var settled = false
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            if settled || reduceMotion {
-                Text(refined).transition(.opacity)
-            } else {
-                Text(Self.marked(from: transcript, to: refined)).transition(.opacity)
-            }
-        }
-        .accessibilityElement()
-        .accessibilityLabel(refined)
-        .task {
-            try? await Task.sleep(for: .seconds(1.0))
-            withAnimation(.spring(response: 0.5, dampingFraction: 0.9)) { settled = true }
-        }
-    }
-
-    static func marked(from old: String, to new: String) -> AttributedString {
-        let a = Array(old), b = Array(new)
-        var removed = Set<Int>(), inserted = Set<Int>()
-        for change in b.difference(from: a) {
-            switch change {
-            case .remove(let offset, _, _): removed.insert(offset)
-            case .insert(let offset, _, _): inserted.insert(offset)
-            }
-        }
-        var result = AttributedString()
-        var i = 0, j = 0
-        while i < a.count || j < b.count {
-            if i < a.count, removed.contains(i) {
-                var piece = AttributedString(String(a[i]))
-                piece.foregroundColor = .secondary
-                piece.strikethroughStyle = .single
-                result += piece
-                i += 1
-            } else if j < b.count {
-                result += AttributedString(String(b[j]))
-                if !inserted.contains(j) { i += 1 }
-                j += 1
-            } else {
-                break
-            }
-        }
-        return result
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
     }
 }
 
@@ -310,10 +229,10 @@ private struct SetupRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(done ? AnyShapeStyle(Color.seal) : AnyShapeStyle(.secondary))
-                    .font(.title3)
-                    .contentTransition(.symbolEffect(.replace))
+                Group {
+                    if done { DoneMark() } else { Image(systemName: "circle").foregroundStyle(.secondary) }
+                }
+                .font(.title3)
                 Text(title).foregroundStyle(done ? .secondary : .primary)
                 Spacer()
                 if !done { Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary) }
@@ -355,7 +274,7 @@ struct KeyboardGuide: View {
                 Button("打開「設定」") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 }
-                .buttonStyle(InkButtonStyle())
+                .buttonStyle(MainButtonStyle())
                 .padding(16)
             }
             .navigationTitle("加入免拍字鍵盤")

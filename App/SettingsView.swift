@@ -73,6 +73,9 @@ struct SettingsView: View {
                     Button("加入免拍字鍵盤的步驟") { showsKeyboardGuide = true }
                     NavigationLink("進階") { AdvancedSettings(draft: $draft) }
                 }
+                Section {
+                    NavigationLink("第三方授權") { NoticesView() }
+                }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("設定")

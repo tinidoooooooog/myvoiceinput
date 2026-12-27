@@ -7,8 +7,8 @@ import UserNotifications
 struct UIPreview: View {
     static var requested: String? { UserDefaults.standard.string(forKey: "uiPreview") }
 
-    static let raw = "嗯那個明天下午三點半，不對，四點在信義區開會，然後幫我帶投影機"
-    static let refined = "明天下午4:00在信義區開會，幫我帶投影機"
+    static let raw = "嗯那個週六早上十點，不對，十一點在河濱公園碰面，然後幫我帶野餐墊"
+    static let refined = "週六早上11點在河濱公園碰面，幫我帶野餐墊"
 
     let name: String
 
@@ -19,12 +19,13 @@ struct UIPreview: View {
 
     var body: some View {
         switch name {
-        case "app-first", "app-result", "app-notice", "app-lifecycle": RootView()
+        case "app-first", "app-result", "app-notice", "app-recording", "app-lifecycle": RootView()
         // 系統提示蓋在 App 上：真的權限詢問
         case "app-lifecycle-alert": RootView().task {
             try? await Task.sleep(for: .seconds(20))
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
         }
+        case "app-notices": NavigationStack { NoticesView() }.tint(.ink)
         case "app-demo": RootView().task { await Self.playApp() }
         case "app-history": RootView(tab: .history)
         case "app-vocabulary": RootView(tab: .vocabulary)
@@ -89,7 +90,7 @@ struct UIPreview: View {
         let first = name == "app-first"
         Settings.asrKey = first ? "" : "preview"
         Shared.defaults.set(!first, forKey: Shared.Key.keyboardReady)
-        SharedStore.vocabulary = ["免拍字", "信義區", "投影機", "百煉"]
+        SharedStore.vocabulary = ["免拍字", "河濱公園", "野餐墊", "百煉"]
         SharedStore.clearHistory()
         if name == "app-notice" { SharedStore.saveNotice("已自動結束，內容在歷史紀錄") }
         if name.hasPrefix("app-lifecycle") {
@@ -118,7 +119,21 @@ struct UIPreview: View {
             state.refinedAt = 2.4
             state.asrModel = Settings.asrModel
         }
+        if name == "app-recording" {
+            state.phase = .recording
+            state.partialText = raw
+            RecordingEngine.shared.isRecording = true
+        }
         RecordingEngine.shared.state = state
+        if name == "app-recording" {
+            Task { @MainActor in
+                let start = Date()
+                while true {
+                    RecordingEngine.shared.previewLevel(Float(speech(at: Date().timeIntervalSince(start))))
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+            }
+        }
     }
 
     @MainActor
@@ -158,13 +173,14 @@ struct UIPreview: View {
 private struct KeyboardStage: View {
     let name: String
     @State private var text = ""
-    @State private var screen: KeyboardPanelView.Screen = .idle("點一下開始說話")
+    @State private var screen: KeyboardPanelView.Screen = .idle("")
     @State private var undo = false
+    @State private var putBack = false
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(["明天幾點碰面？", "需要準備什麼嗎"], id: \.self) {
+                ForEach(["週六幾點碰面？", "要帶什麼嗎"], id: \.self) {
                     Text($0).padding(.horizontal, 14).padding(.vertical, 9)
                         .background(Color(uiColor: .systemGray5), in: RoundedRectangle(cornerRadius: 19))
                 }
@@ -177,7 +193,7 @@ private struct KeyboardStage: View {
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .overlay(RoundedRectangle(cornerRadius: 21).stroke(Color(uiColor: .separator)))
                 .padding(12)
-            PanelHost(screen: screen, showsUndo: undo)
+            PanelHost(name: name, screen: screen, canUndo: undo, canPutBack: putBack)
                 .frame(height: KeyboardPanelView.regularHeight)
                 .padding(.bottom, 58)
                 // 模擬系統鍵盤底色，實機由系統提供
@@ -191,16 +207,18 @@ private struct KeyboardStage: View {
 
     private func run() async {
         switch name {
-        case "kb-standby": screen = .needsStandby("先開啟待命，才能說話")
         case "kb-blocked": screen = .needsStandby("鍵盤收不到聲音，請開啟待命")
-        case "kb-opening": screen = .processing("正在開麥克風")
         case "kb-access": screen = .needsFullAccess
-        case "kb-notice": screen = .idle("太久沒說話，已結束並存進歷史")
+        case "kb-notice": screen = .idle("已自動結束，內容在歷史紀錄")
         case "kb-problem": screen = .problem("沒聽到內容，再說一次")
-        case "kb-recording": screen = .recording(seconds: 7, quiet: false)
+        case "kb-opening": screen = .opening
+        case "kb-recording": screen = .recording(quiet: false)
+        case "kb-quiet": screen = .recording(quiet: true)
+        case "kb-processing": screen = .processing
         case "kb-done":
             text = UIPreview.refined
             undo = true
+        case "kb-putback": putBack = true
         case "kb-demo":
             try? await Task.sleep(for: .seconds(1.5))
             while !Task.isCancelled { await play() }
@@ -214,36 +232,39 @@ private struct KeyboardStage: View {
         let start = Date()
         while Date().timeIntervalSince(start) < 4.4 {
             let t = Date().timeIntervalSince(start)
-            screen = .recording(seconds: Int(t), quiet: false)
+            screen = .recording(quiet: false)
             text = String(UIPreview.raw.prefix(Int(t / 4.2 * Double(UIPreview.raw.count))))
             try? await Task.sleep(for: .milliseconds(100))
         }
-        screen = .processing("整理中")
-        try? await Task.sleep(for: .seconds(1.5))
-        text = UIPreview.refined
-        screen = .done("整理好了")
-        undo = true
-        try? await Task.sleep(for: .seconds(1.1))
-        screen = .idle("點一下開始說話")
+        screen = .processing
         try? await Task.sleep(for: .seconds(1.8))
+        text = UIPreview.refined
+        undo = true
+        screen = .done("寫好了")
+        try? await Task.sleep(for: .seconds(2.5))
     }
 }
 
 private struct PanelHost: UIViewRepresentable {
+    let name: String
     let screen: KeyboardPanelView.Screen
-    let showsUndo: Bool
+    let canUndo: Bool
+    let canPutBack: Bool
 
     func makeUIView(context: Context) -> KeyboardPanelView {
         let view = KeyboardPanelView()
         let start = Date()
-        view.orb.levelProvider = { UIPreview.speech(at: Date().timeIntervalSince(start)) }
+        view.talk.levelProvider = { UIPreview.speech(at: Date().timeIntervalSince(start)) }
+        if name == "kb-send" { view.returnTitle = "傳送" }
+        if name == "kb-globe" { view.showsGlobe = true; view.returnTitle = "下一個" }
         view.render(screen, animated: false)
         return view
     }
 
     func updateUIView(_ view: KeyboardPanelView, context: Context) {
+        view.canUndo = canUndo
+        view.canPutBack = canPutBack
         view.render(screen)
-        view.showsUndo = showsUndo
     }
 }
 #endif

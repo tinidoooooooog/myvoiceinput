@@ -81,7 +81,7 @@ struct HistoryView: View {
                     Label(copied ? "已複製" : "複製", systemImage: copied ? "checkmark" : "doc.on.doc")
                         .labelStyle(CopyLabelStyle(showsTitle: copied))
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(copied ? AnyShapeStyle(Color.seal) : AnyShapeStyle(.secondary))
+                        .foregroundStyle(copied ? AnyShapeStyle(Color.ink) : AnyShapeStyle(.secondary))
                 }
                 Text(text).foregroundStyle(.primary)
                 if item.refined != item.transcript {

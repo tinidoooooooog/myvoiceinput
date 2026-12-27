@@ -22,7 +22,7 @@ class KeyboardViewController: UIInputViewController {
     private var insertedTranscript = ""
     private var insertedPartial = ""
     private var insertedRefined = ""
-    private var lastTranscriptForUndo = ""
+    private var fullTranscript = ""      // 整理版換上時的完整逐字稿，復原後可以放回
     /// 還在整理就接著講下一句時，前面幾句的逐字稿，依序接在目前這句前面。
     private var trail: [(session: String, text: String)] = []
     private var isRecording = false
@@ -37,6 +37,10 @@ class KeyboardViewController: UIInputViewController {
     private var isShowing = false
     private var notice: String?          // 自動結束的提示，留在待命畫面上直到下次說話
 
+    private lazy var editor = FieldEditor(field: { [unowned self] in self.textDocumentProxy },
+                                          documentID: { [unowned self] in self.documentID })
+    private var replacedText = ""        // 開始說話時選取的文字，第一個字寫進去就會被換掉
+
     let microphone = WebMicrophone()
     private var recorder: RecordingEngine { .keyboard }
     private var direct = false           // 這一句是鍵盤自己錄的
@@ -47,7 +51,7 @@ class KeyboardViewController: UIInputViewController {
 
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    private let tapHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let tapHaptic = UIImpactFeedbackGenerator(style: .light)
     private let doneHaptic = UINotificationFeedbackGenerator()
 
     override func viewDidLoad() {
@@ -68,14 +72,26 @@ class KeyboardViewController: UIInputViewController {
         ])
         panel.onMic = { [weak self] in self?.micTapped() }
         panel.onOpenApp = { [weak self] in self?.openMainApp() }
-        panel.onUndo = { [weak self] in self?.undoTapped() }
-        panel.onSpace = { [weak self] in self?.insertKey(" ") }
-        panel.onReturn = { [weak self] in self?.insertKey("\n") }
+        panel.onUndo = { [weak self] in self?.editor.undo() }
+        panel.onPutBack = { [weak self] in self?.editor.putBack() }
+        panel.onType = { [weak self] in self?.typeKey($0) }
         panel.onDelete = { [weak self] in
             self?.touchedSinceInsert = true
-            self?.textDocumentProxy.deleteBackward()
+            self?.editor.delete(continuing: $0)
         }
-        panel.orb.levelProvider = { [weak self] in
+        panel.onEraseAll = { [weak self] in
+            self?.touchedSinceInsert = true
+            self?.editor.eraseAll()
+        }
+        editor.onChange = { [weak self] in
+            guard let self else { return }
+            self.panel.canUndo = self.editor.canUndo
+            self.panel.canPutBack = self.editor.canPutBack
+        }
+        editor.onSaid = { [weak self] in self?.panel.announce($0) }
+        editor.onProblem = { [weak self] in self?.finishProblem($0) }
+        panel.talk.levelProvider = { [weak self] in
+            guard self?.openingSince == nil else { return 0 }   // 麥克風還沒開好，不能裝作聽到了
             let level = self?.direct == true ? RecordingEngine.keyboard.level : SharedStore.audioLevel
             if level > 0.12 { self?.lastHeardAt = Date().timeIntervalSince1970 }
             return CGFloat(level)
@@ -106,6 +122,7 @@ class KeyboardViewController: UIInputViewController {
 
     @objc private func hostEnteredBackground() {
         isShowing = false
+        editor.clear()
         leave()
         microphone.unload()
     }
@@ -132,8 +149,9 @@ class KeyboardViewController: UIInputViewController {
         notice = nil
         blocked = AVAudioApplication.shared.recordPermission == .denied ? "還沒允許麥克風，請開啟待命" : nil
         prepareMicrophone()
-        panel.showsUndo = false
-        panel.globeKey.isHidden = !needsInputModeSwitchKey
+        editor.clear()
+        tapHaptic.prepare()
+        panel.showsGlobe = needsInputModeSwitchKey
         updateHeight()
         updateReturnTitle()
         if hasFullAccess { Shared.defaults.set(true, forKey: Shared.Key.keyboardReady) }
@@ -154,6 +172,7 @@ class KeyboardViewController: UIInputViewController {
         pollTimer?.invalidate()
         cancelSettle()
         isShowing = false
+        editor.clear()
         leave()
         microphone.unload()
     }
@@ -176,6 +195,7 @@ class KeyboardViewController: UIInputViewController {
         let wasRecording = isRecording
         tell(Shared.Notify.leaveDictation)
         resetSession()
+        editor.clear()
         if wasRecording {
             doneHaptic.notificationOccurred(.warning)
             finish(.idle("已自動結束"), hold: 1.5)   // 存好之後會換成「內容在歷史紀錄」
@@ -187,6 +207,7 @@ class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         updateReturnTitle()
+        if !isRecording, !isWaiting { editor.hostChanged() }
     }
 
     private func updateHeight() {
@@ -202,7 +223,7 @@ class KeyboardViewController: UIInputViewController {
         case .next: panel.returnTitle = "下一個"
         case .done: panel.returnTitle = "完成"
         case .join: panel.returnTitle = "加入"
-        default: panel.returnTitle = "換行"
+        default: panel.returnTitle = ""
         }
     }
 
@@ -215,29 +236,32 @@ class KeyboardViewController: UIInputViewController {
     private func startRecording() {
         let standby = SharedStore.engineAlive   // 待命開著就照舊由主 App 錄，不會兩邊同時錄
         guard standby || canRecordHere else { showIdle(); return }
-        // 收尾只有幾百毫秒，這時重錄會讓上一句遺失
-        if isWaiting, insertedTranscript.isEmpty { return }
+        // 收尾只有幾百毫秒，這時重錄會讓上一句遺失；全刪到一半也先讓它刪完
+        if isWaiting && insertedTranscript.isEmpty || editor.isErasing { return }
         cancelSettle()
         previousSessionID = SharedStore.loadState().sessionID
         let unfinished = isWaiting && cursorFollows(insertedTranscript)
             ? trail + [(activeSessionID, insertedTranscript)] : []
+        if !unfinished.isEmpty { recordSentence() }
         resetSession()
+        editor.dropOffer()
         trail = unfinished
         isRecording = true
         isShowing = true
         notice = nil
         document = documentID
         anchor = textDocumentProxy.documentContextBeforeInput ?? ""
+        replacedText = textDocumentProxy.selectedText ?? ""
         SharedStore.keyboardBeat = uptime
         startedAt = Date().timeIntervalSince1970
         lastHeardAt = startedAt
-        panel.showsUndo = false
         direct = !standby
-        tapHaptic.impactOccurred()
+        // 先開始收音，再震動、再動畫：畫面怎麼動都不會拖慢收音
         if direct { return openMicrophone() }
         if let context = fieldContext { SharedStore.saveContext(context) } else { SharedStore.clearContext() }
         DarwinNotify.post(Shared.Notify.startDictation)
-        panel.render(.recording(seconds: 0, quiet: false))
+        tapHaptic.impactOccurred()
+        panel.render(.recording(quiet: false))
         microphone.unload()   // 待命是後來才開的：收音頁面用不到了
     }
 
@@ -245,10 +269,11 @@ class KeyboardViewController: UIInputViewController {
 
     private func openMicrophone() {
         openingSince = uptime
-        panel.render(.processing("正在開麥克風"))
         microphone.open(in: view, noiseReduction: Settings.noiseReduction) { [weak self] problem in
             self?.microphoneOpened(problem)
         }
+        tapHaptic.impactOccurred()
+        panel.render(.opening)
     }
 
     private func microphoneOpened(_ problem: String?) {
@@ -269,8 +294,7 @@ class KeyboardViewController: UIInputViewController {
         RecordingLog.update(activeSessionID) { $0.opened = self.uptime - since }
         startedAt = Date().timeIntervalSince1970
         lastHeardAt = startedAt
-        tapHaptic.impactOccurred()
-        panel.render(.recording(seconds: 0, quiet: false))
+        panel.render(.recording(quiet: false))
     }
 
     /// 還沒開始收音就又按一下、或離開了：什麼都沒錄到，直接回到原本的畫面。
@@ -307,7 +331,7 @@ class KeyboardViewController: UIInputViewController {
         stoppedAt = Date().timeIntervalSince1970
         tell(Shared.Notify.stopDictation)
         tapHaptic.impactOccurred(intensity: 0.7)
-        panel.render(.processing("聽寫中"))
+        panel.render(.processing)
     }
 
     private func resetSession() {
@@ -316,12 +340,14 @@ class KeyboardViewController: UIInputViewController {
         insertedTranscript = ""
         insertedRefined = ""
         insertedPartial = ""
+        fullTranscript = ""
         isRecording = false
         isWaiting = false
         touchedSinceInsert = false
         trail = []
         document = nil
         anchor = ""
+        replacedText = ""
         seesText = false
         mismatchSince = nil
     }
@@ -336,7 +362,7 @@ class KeyboardViewController: UIInputViewController {
             panel.render(.needsStandby(blocked ?? "先開啟待命，才能說話"), animated: animated)
         } else {
             if isShowing, let new = SharedStore.takeNotice() { notice = new }
-            panel.render(.idle(notice ?? "點一下開始說話"), animated: animated)
+            panel.render(.idle(notice ?? ""), animated: animated)
         }
     }
 
@@ -346,6 +372,8 @@ class KeyboardViewController: UIInputViewController {
     }
 
     private func finish(_ screen: KeyboardPanelView.Screen, hold: TimeInterval) {
+        // 先記好這一句，黑色縮回去的同時復原鍵就亮
+        if isRecording || isWaiting { recordSentence() }
         isRecording = false
         isWaiting = false
         panel.render(screen)
@@ -373,9 +401,19 @@ class KeyboardViewController: UIInputViewController {
 
     // MARK: - 文字
 
-    private func insertKey(_ text: String) {
+    private func typeKey(_ text: String) {
         touchedSinceInsert = true
-        textDocumentProxy.insertText(text)
+        editor.type(text)
+        // 送出、搜尋這類動作之後，輸入框已經是另一回事了
+        if text == "\n", textDocumentProxy.returnKeyType ?? .default != .default { editor.clear() }
+    }
+
+    /// 剛寫進輸入框的這一句記成一步，之後可以整句拿掉。
+    private func recordSentence() {
+        let text = [insertedRefined, insertedTranscript, insertedPartial].first { !$0.isEmpty } ?? ""
+        guard !text.isEmpty else { return }   // 是不是還在原處，等真的要復原時再核對
+        editor.record(base: anchor, replaced: replacedText, inserted: text,
+                      raw: insertedRefined.isEmpty ? "" : fullTranscript, session: activeSessionID)
     }
 
     private func deleteBackward(count: Int) {
@@ -446,22 +484,6 @@ class KeyboardViewController: UIInputViewController {
         return now - since > 1 ? .left : .unsure
     }
 
-    private func undoTapped() {
-        guard !insertedRefined.isEmpty else { return }
-        defer {
-            insertedRefined = ""
-            panel.showsUndo = false
-        }
-        guard cursorFollows(insertedRefined) else {
-            finishProblem("文字改過了，逐字稿在 App 的歷史裡")
-            return
-        }
-        deleteBackward(count: insertedRefined.count)
-        textDocumentProxy.insertText(lastTranscriptForUndo)
-        tapHaptic.impactOccurred(intensity: 0.7)
-        finish(.idle("已改回逐字稿"), hold: 1.6)
-    }
-
     private func openMainApp() {
         guard let url = URL(string: "voiceinput://standby") else { return }
         var responder: UIResponder? = self
@@ -485,6 +507,7 @@ class KeyboardViewController: UIInputViewController {
         applyLateRefined()
         guard isRecording || isWaiting else {
             if settleTimer == nil { showIdle() }
+            editor.check()
             return
         }
         if openingSince != nil {
@@ -506,18 +529,20 @@ class KeyboardViewController: UIInputViewController {
             return
         }
         let now = Date().timeIntervalSince1970
-        // 主 App 還活著卻沒接到、或收尾卡住時的保險；主 App 自己最慢約 30 秒就會回報失敗
+        // 主 App 還活著卻沒接到、或收尾卡住時的保險。引擎自己會回報失敗，最慢是重送兩次，
+        // 每次最多「錄音長度加 15 秒」，所以越長的錄音要等越久
         let unanswered = activeSessionID.isEmpty && now - startedAt > 5
-        let stuck = isWaiting && now - max(stoppedAt, s.updatedAt) > 60
+        let stuck = isWaiting && now - max(stoppedAt, s.updatedAt) > 60 + 2 * max(0, stoppedAt - startedAt)
         if unanswered || stuck {
             let kept = !insertedTranscript.isEmpty
             if isRecording { tell(Shared.Notify.stopDictation) }
+            recordSentence()
             resetSession()
             finishProblem(kept ? "沒整理成功，先留逐字稿" : "沒有回應，再說一次")
             return
         }
         if isRecording {
-            panel.render(.recording(seconds: Int(now - startedAt), quiet: now - lastHeardAt > 3))
+            panel.render(.recording(quiet: now - lastHeardAt > 3))
         }
         if s.left, !activeSessionID.isEmpty, s.sessionID == activeSessionID { return leave() }
         switch place() {
@@ -540,7 +565,8 @@ class KeyboardViewController: UIInputViewController {
             if s.phase == .finalizing, isRecording {
                 isRecording = false
                 isWaiting = true
-                panel.render(.processing("聽寫中"))
+                stoppedAt = now
+                panel.render(.processing)
             }
         case .transcript, .refining:
             insertTranscript(s.transcript)
@@ -549,9 +575,9 @@ class KeyboardViewController: UIInputViewController {
             } else if s.phase == .refining {
                 isRecording = false
                 isWaiting = true
-                panel.render(.processing("整理中"))
+                panel.render(.processing)
             } else if !Settings.refineEnabled {
-                finishDone("好了")
+                finishDone("寫好了")
             }
         case .refined:
             insertTranscript(s.transcript)
@@ -581,6 +607,7 @@ class KeyboardViewController: UIInputViewController {
             guard cursorFollows(old) else { return }
             deleteBackward(count: old.count)
             textDocumentProxy.insertText(late[1] + after)
+            editor.refined(session: late[0], text: late[1])
             let oldTrail = trail.map(\.text).joined()
             trail[index] = (session: "", text: late[1])
             if anchor.hasSuffix(oldTrail) { anchor.removeLast(oldTrail.count) }
@@ -599,13 +626,12 @@ class KeyboardViewController: UIInputViewController {
         insertedPartial = ""
         textDocumentProxy.insertText(text)
         insertedTranscript = text
-        lastTranscriptForUndo = text
         touchedSinceInsert = false
     }
 
     private func replaceWithRefined(_ text: String, retry: Bool) {
         guard isWaiting || isRecording, insertedRefined.isEmpty, !text.isEmpty else { return }
-        guard text != insertedTranscript else { finishDone("好了"); return }
+        guard text != insertedTranscript else { finishDone("寫好了"); return }
         guard cursorFollows(insertedTranscript) else {
             // 剛插入時系統給的上下文可能還沒更新，隔一下再確認一次
             if retry {
@@ -622,9 +648,8 @@ class KeyboardViewController: UIInputViewController {
         deleteBackward(count: insertedTranscript.count)
         textDocumentProxy.insertText(text)
         insertedRefined = text
-        lastTranscriptForUndo = direct ? recorder.state.transcript : SharedStore.loadState().transcript
+        fullTranscript = direct ? recorder.state.transcript : SharedStore.loadState().transcript
         touchedSinceInsert = false
-        finishDone("整理好了")
-        panel.showsUndo = true
+        finishDone("寫好了")
     }
 }

@@ -5,7 +5,7 @@ import json
 
 from aiohttp import web
 
-HEAD = "明天下午三點"
+HEAD = "週五傍晚六點"
 drops = 0
 hangs = 0
 cuts = set()
@@ -33,7 +33,7 @@ async def asr(request):
                 break
             if model == "pause" and received == 0:
                 await text("第一句，", end=True)
-            elif received == 0 and live and model not in ("count", "late", "hang", "params", "quiet"):
+            elif received == 0 and live and model not in ("count", "late", "hang", "params", "quiet", "mute"):
                 await text(HEAD)
             received += len(msg.data)
             total += len(msg.data)
@@ -73,7 +73,7 @@ async def asr(request):
                 break
             if model in ("tail", "nofinal"):
                 await asyncio.sleep(0.5)
-                await text(HEAD + "開會")
+                await text(HEAD + "去接")
                 if model == "nofinal":
                     nofinals += 1
                     if nofinals % 2:  # 每兩次連線有一次等不到正式結果
@@ -84,11 +84,13 @@ async def asr(request):
                 await text("第二句", end=True)
                 await event("task-finished")
                 continue
+            if model == "mute":
+                continue  # 收下聲音，什麼都不回
             if model == "quiet":
                 await event("task-finished")
                 continue
             final = {"count": f"收到{received}", "params": summary, "cut": f"補送{received}|{summary}", "cut2": f"補送{received}", "cut3": f"補送{received}",
-                     "fallback": f"退回{name[-9:]}{received}|{summary}", "drop": "重送成功", "hang": "重送成功"}.get(model, HEAD + "開會記得帶電腦")
+                     "fallback": f"退回{name[-9:]}{received}|{summary}", "drop": "重送成功", "hang": "重送成功"}.get(model, HEAD + "去接小孩再買牛奶")
             # 用量是這次任務的累計：中間先回一部分，結束時回全部。其他模型不回，讓客戶端估算
             counted = model == "fallback"
             await text(final, end=True, usage={"duration": 2, "input_tokens": 20, "output_tokens": 5} if counted else None)

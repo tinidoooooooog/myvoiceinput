@@ -20,6 +20,8 @@ targets:
     sources:
       - App
       - Shared
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
     entitlements:
       path: App/App.entitlements
       properties:
@@ -94,6 +96,7 @@ targets:
       - Harness
       - Shared
       - path: Keyboard/KeyboardViewController.swift
+      - path: Keyboard/FieldEditor.swift
       - path: Keyboard/WebMicrophone.swift
       - path: App/AppEngine.swift
     info:
