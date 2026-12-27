@@ -28,8 +28,6 @@ final class FieldEditor {
     /// 正在動游標看前面還有沒有字，這時的按鍵先排隊
     private(set) var isPeeking = false
     private var queue: [() -> Void] = []
-    private var syncedAt: TimeInterval = 0 // 系統上次說輸入框變了
-    private var busyUntil: TimeInterval = 0   // 一次刪很多字，最晚到這時都還可能在刪
     private var dried = false              // 看得到的字剛好被刪光，前面可能還有
     private var edits = 0                  // 每次改動加一；全刪等到一半，使用者做了別的事就停
 
@@ -170,14 +168,15 @@ final class FieldEditor {
     }
 
     /// 刪到一段的開頭時，系統手上沒有字，而且不會自己更新；游標往前動一格再回來，它才會給前一段。
-    /// 回傳前面還有沒有字。
+    /// 回傳前面還有沒有字。limit 是等多久都沒動就當作已經在最前面；有按鍵在排隊時不等那麼久。
     @discardableResult
-    private func peek() async -> Bool {
+    private func peek(_ limit: TimeInterval = 0.4) async -> Bool {
         isPeeking = true
         dried = false
-        let old = look
-        field().adjustTextPosition(byCharacterOffset: -1)
-        let more = await settled(0.4) { $0 != old }   // 已經在最前面的話，游標不會動
+        let old = look, start = now
+        field().adjustTextPosition(byCharacterOffset: -1)   // 已經在最前面的話，游標不會動
+        while look == old, now - start < (queue.isEmpty ? limit : min(limit, 0.25)) { try? await Task.sleep(for: .milliseconds(12)) }
+        let more = look != old
         if more {
             field().adjustTextPosition(byCharacterOffset: 1)
             _ = await settled(0.4, steady: 2) { $0.after == old.after && !$0.before.isEmpty }
@@ -187,18 +186,6 @@ final class FieldEditor {
         queue = []
         waiting.forEach { $0() }
         return more
-    }
-
-    /// 每次輸入框有變化，系統都會通知鍵盤，包括自己改的。
-    func hostSynced() { syncedAt = now }
-
-    private func sent(_ count: Int) { busyUntil = now + 0.3 + Double(count) * 0.02 }
-
-    /// 等系統把送出去的刪除做完：收到通知而且停了一下就算；一直沒通知就等到最晚的時間。
-    private func caughtUp(since start: TimeInterval, while wanted: @MainActor () -> Bool) async {
-        while wanted(), now < busyUntil, syncedAt <= start || now - syncedAt < 0.15 {
-            try? await Task.sleep(for: .milliseconds(12))
-        }
     }
 
     /// 游標正在動的話，等它回來再做。
@@ -285,7 +272,7 @@ final class FieldEditor {
 
     /// 輸入框被別人改過。空的輸入框看不出是不是換了對話，只要不是自己改的就不再復原。
     func hostChanged() {
-        guard !isErasing, !isWatching, now - editedAt > 0.7, now > busyUntil + 0.4, behind.isEmpty, ahead.isEmpty, canUndo || canPutBack else { return }
+        guard !isErasing, !isWatching, now - editedAt > 0.7, behind.isEmpty, ahead.isEmpty, canUndo || canPutBack else { return }
         clear()
     }
 
@@ -350,8 +337,6 @@ final class FieldEditor {
         var shown = behind
         if shown.first == "\u{FFFD}" { shown.removeFirst() }
         for _ in shown { field().deleteBackward() }
-        let sentAt = now
-        sent(shown.count)
         if joins { steps.removeLast() }
         if !(shown + first).isEmpty { push(Step(base: "", removed: shown + first, after: ahead), from: [shown]) }
         deleting = false
@@ -364,10 +349,8 @@ final class FieldEditor {
             // 使用者已經做了別的事，就停在這裡
             let wanted = { @MainActor in self.edits == mine && self.round == round }
             defer { self.isWatching = false }
-            if !nothingYet { await self.caughtUp(since: sentAt, while: wanted) }
-            guard wanted() else { return }
             if !nothingYet, self.look == Look(before: "", after: "") {
-                let more = await self.peek()
+                let more = await self.peek(0.4 + 0.015 * Double(shown.count))
                 guard wanted() else { return }
                 // 有些 App 不給別行的字，但會說輸入框裡還有字
                 guard more || self.field().hasText else { return self.onSaid("已全部刪除") }
@@ -470,26 +453,31 @@ final class FieldEditor {
             place = max(0, stepped ? found - 1 : found)
         }
 
-        // 整篇都對過了，一次刪完；中途換了輸入框就停
+        // 整篇都對過了，一次刪完，只先留開頭第一個看得到的字當記號：看到它才知道前面送出的都刪完了
         let home = documentID()
-        var gone = 0
-        while gone < whole.count, wanted(), documentID() == home {
-            let count = min(whole.count - gone, 100)
+        let sign = (whole.firstIndex { $0 != "\n" } ?? -1) + 1
+        var kept = whole.count
+        while kept > sign, wanted(), documentID() == home {
+            let count = min(kept - sign, 100)
             for _ in 0..<count { field().deleteBackward() }
-            gone += count
+            kept -= count
             try? await Task.sleep(for: .milliseconds(12))
         }
-        sent(gone)
-        await caughtUp(since: now, while: wanted)
-        guard wanted(), documentID() == home else { return (String(whole[..<place]), String(whole[place...]), false) }
-        // 有的字要刪兩下才會消失，所以看一下前面還剩什麼，剩的就不算刪掉
-        var kept = whole.count - gone
-        if await peek() {
-            let place = look
-            travelled = 0
-            if let left = await readBack(known: "", while: wanted), text.hasPrefix(left.text) { kept = left.text.count }
-            field().adjustTextPosition(byCharacterOffset: -travelled)
-            _ = await settled(0.5) { $0 == place }
+        guard wanted(), documentID() == home, kept == sign else { return (String(whole[..<place]), String(whole[place...]), false) }
+        if sign > 0 {
+            let mark = whole[sign - 1], before = String(whole[..<(sign - 1)])
+            field().adjustTextPosition(byCharacterOffset: -String(mark).utf16.count)
+            let done = await settled(0.5 + 0.03 * Double(whole.count)) { $0.after.first == mark && self.fits(before, before: $0.before) }
+            field().adjustTextPosition(byCharacterOffset: String(mark).utf16.count)
+            if done {
+                _ = await settled(0.5) { $0.before.last == mark }
+                for _ in 0..<sign { field().deleteBackward() }
+                kept = 0
+            } else if let left = await readBack(known: "", while: wanted), text.hasPrefix(left.text) {
+                // 有的字要刪兩下才會消失：剩下的不算刪掉
+                kept = left.text.count
+                _ = await move(left.text.utf16.count)
+            }
         }
         let cut = max(place, kept)
         return (String(whole[min(place, kept)..<place]), String(whole[cut...]), kept == 0)
