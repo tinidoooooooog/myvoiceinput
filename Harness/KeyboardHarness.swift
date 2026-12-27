@@ -469,7 +469,8 @@ final class HarnessController: UIViewController {
             while field.text != "", -start.timeIntervalSinceNow < 60 { await wait(0.02) }
             let took = -start.timeIntervalSinceNow
             let empty = field.text == ""
-            await wait(1.5)
+            await wait(0.5)
+            for _ in 0..<100 where panel?.canUndo != true { await wait(0.05) }
             press("復原")
             await wait(0.6)
             let place = field.selectedRange.location

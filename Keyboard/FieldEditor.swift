@@ -28,6 +28,8 @@ final class FieldEditor {
     /// 正在動游標看前面還有沒有字，這時的按鍵先排隊
     private(set) var isPeeking = false
     private var queue: [() -> Void] = []
+    private var syncedAt: TimeInterval = 0 // 系統上次說輸入框變了
+    private var busyUntil: TimeInterval = 0   // 一次刪很多字，最晚到這時都還可能在刪
     private var dried = false              // 看得到的字剛好被刪光，前面可能還有
     private var edits = 0                  // 每次改動加一；全刪等到一半，使用者做了別的事就停
 
@@ -187,6 +189,18 @@ final class FieldEditor {
         return more
     }
 
+    /// 每次輸入框有變化，系統都會通知鍵盤，包括自己改的。
+    func hostSynced() { syncedAt = now }
+
+    private func sent(_ count: Int) { busyUntil = now + 0.3 + Double(count) * 0.02 }
+
+    /// 等系統把送出去的刪除做完：收到通知而且停了一下就算；一直沒通知就等到最晚的時間。
+    private func caughtUp(since start: TimeInterval, while wanted: @MainActor () -> Bool) async {
+        while wanted(), now < busyUntil, syncedAt <= start || now - syncedAt < 0.15 {
+            try? await Task.sleep(for: .milliseconds(12))
+        }
+    }
+
     /// 游標正在動的話，等它回來再做。
     func whenFree(_ action: @escaping () -> Void) {
         if isPeeking { queue.append(action) } else { action() }
@@ -252,7 +266,7 @@ final class FieldEditor {
 
     /// 沒在聽寫時定期看一下，對不上就把復原鍵變灰。
     func check() {
-        guard !isErasing, !isPeeking, waitingUndos == 0, now - editedAt > 0.3, let expected = steps.last?.expected ?? offer?.base else { return }
+        guard !isErasing, !isPeeking, !isWatching, waitingUndos == 0, now - editedAt > 0.3, let expected = steps.last?.expected ?? offer?.base else { return }
         if matches(expected, after: steps.last?.after ?? offer?.after ?? "", seen: steps.last?.seen) { return mismatchSince = nil }
         if learn() { return }
         let since = mismatchSince ?? now
@@ -271,7 +285,7 @@ final class FieldEditor {
 
     /// 輸入框被別人改過。空的輸入框看不出是不是換了對話，只要不是自己改的就不再復原。
     func hostChanged() {
-        guard !isErasing, now - editedAt > 0.7, behind.isEmpty, ahead.isEmpty, canUndo || canPutBack else { return }
+        guard !isErasing, !isWatching, now - editedAt > 0.7, now > busyUntil + 0.4, behind.isEmpty, ahead.isEmpty, canUndo || canPutBack else { return }
         clear()
     }
 
@@ -336,6 +350,8 @@ final class FieldEditor {
         var shown = behind
         if shown.first == "\u{FFFD}" { shown.removeFirst() }
         for _ in shown { field().deleteBackward() }
+        let sentAt = now
+        sent(shown.count)
         if joins { steps.removeLast() }
         if !(shown + first).isEmpty { push(Step(base: "", removed: shown + first, after: ahead), from: [shown]) }
         deleting = false
@@ -347,11 +363,8 @@ final class FieldEditor {
         Task { @MainActor in
             // 使用者已經做了別的事，就停在這裡
             let wanted = { @MainActor in self.edits == mine && self.round == round }
-            let deadline = self.now + 0.25
-            while !nothingYet, wanted(), self.now < deadline, self.look == Look(before: "", after: "") {
-                try? await Task.sleep(for: .milliseconds(12))
-            }
             defer { self.isWatching = false }
+            if !nothingYet { await self.caughtUp(since: sentAt, while: wanted) }
             guard wanted() else { return }
             if !nothingYet, self.look == Look(before: "", after: "") {
                 let more = await self.peek()
@@ -459,16 +472,18 @@ final class FieldEditor {
 
         // 整篇都對過了，一次刪完；中途換了輸入框就停
         let home = documentID()
-        var sent = 0
-        while sent < whole.count, wanted(), documentID() == home {
-            let count = min(whole.count - sent, 100)
+        var gone = 0
+        while gone < whole.count, wanted(), documentID() == home {
+            let count = min(whole.count - gone, 100)
             for _ in 0..<count { field().deleteBackward() }
-            sent += count
+            gone += count
             try? await Task.sleep(for: .milliseconds(12))
         }
+        sent(gone)
+        await caughtUp(since: now, while: wanted)
         guard wanted(), documentID() == home else { return (String(whole[..<place]), String(whole[place...]), false) }
         // 有的字要刪兩下才會消失，所以看一下前面還剩什麼，剩的就不算刪掉
-        var kept = whole.count - sent
+        var kept = whole.count - gone
         if await peek() {
             let place = look
             travelled = 0

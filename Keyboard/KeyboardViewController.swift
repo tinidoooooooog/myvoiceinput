@@ -207,6 +207,7 @@ class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         updateReturnTitle()
+        editor.hostSynced()
         if !isRecording, !isWaiting { editor.hostChanged() }
     }
 
