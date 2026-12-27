@@ -55,7 +55,7 @@ final class QwenASRClient: NSObject {
     private var taskID = ""
     private var started = false
     private var finishing = false
-    private var pendingAudio: [Data] = []       // task-started 前先緩衝
+    private var pendingAudio: [(data: Data, sent: (() -> Void)?)] = []   // task-started 前先緩衝
     private var finalSentences: [String] = []   // 已定稿句子
     private var currentPartial = ""
     private var completed = false               // 已收到結束或失敗，之後的斷線不算錯誤
@@ -91,7 +91,8 @@ final class QwenASRClient: NSObject {
     func start() { queue.async { self.open() } }
 
     /// 送 PCM16 16kHz mono 音訊（建議約 100ms 一包 = 3200 bytes）
-    func sendAudio(_ data: Data) { queue.async { self.send(data) } }
+    /// sent 在這一包真的交給網路之後才呼叫，用來避免整段錄音堆在連線裡。
+    func sendAudio(_ data: Data, sent: (() -> Void)? = nil) { queue.async { self.send(data, sent) } }
 
     func finish() { queue.async { self.sendFinish() } }
 
@@ -140,11 +141,11 @@ final class QwenASRClient: NSObject {
         sendJSON(msg)
     }
 
-    private func send(_ data: Data) {
-        guard started else { pendingAudio.append(data); return }
+    private func send(_ data: Data, _ sent: (() -> Void)?) {
+        guard started else { pendingAudio.append((data, sent)); return }
         sentBytes += data.count
         task?.send(.data(data)) { [weak self] err in
-            if let err { self?.fail("送音訊失敗：\(err.localizedDescription)") }
+            if let err { self?.fail("送音訊失敗：\(err.localizedDescription)") } else { sent?() }
         }
     }
 
@@ -206,7 +207,7 @@ final class QwenASRClient: NSObject {
         switch event {
         case "task-started":
             started = true
-            for chunk in pendingAudio { send(chunk) }
+            for chunk in pendingAudio { send(chunk.data, chunk.sent) }
             pendingAudio.removeAll()
             if finishing { sendFinish() }
 

@@ -18,10 +18,10 @@ private final class OneShotRun {
     /// 官方範例每包 100 ms，換算是 3200 bytes
     private static let packetBytes = 3200
     /// 官方範例模擬邊講邊送，所以每包隔 100 ms。這裡的聲音早就錄好了，照原速送等於要使用者再等一遍，
-    /// 改成十倍速；仍然隔開送，長錄音才不會一口氣全塞進連線。
+    /// 最快十倍速。上一包真的送出去才送下一包：網路慢時，整段錄音不會在連線裡又堆一份。
     private static let packetGap = 0.01
     private static let checkEvery = 0.5
-    /// 全部送出後，這麼久沒有新文字就當作連線卡住
+    /// 這麼久送不出去、也沒有新文字，就當作連線卡住
     private static let quietLimit = 15.0
 
     private let pcm: Data
@@ -64,10 +64,13 @@ private final class OneShotRun {
             return
         }
         let next = min(position + Self.packetBytes, pcm.endIndex)
-        client.sendAudio(pcm.subdata(in: position..<next))
+        client.sendAudio(pcm.subdata(in: position..<next)) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.packetGap) {
+                self?.quiet = 0
+                self?.sendNext()
+            }
+        }
         position = next
-        quiet = 0
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.packetGap) { [weak self] in self?.sendNext() }
     }
 
     /// 累加檢查次數而不比對時鐘：App 被系統暫停再醒來時，結果可能已經到了，不能一醒來就判定逾時。

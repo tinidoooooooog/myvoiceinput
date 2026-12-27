@@ -2,8 +2,8 @@ import AVFoundation
 import Foundation
 import UIKit
 
-/// 背景錄音引擎（Wispr 式繞法核心）：
-/// 主 App 維持 AVAudioSession + AVAudioEngine 常駐，鍵盤擴充透過
+/// 錄音、辨識、整理的流程。
+/// 鍵盤擴充不能自己開麥克風，所以由主 App 維持 AVAudioSession + AVAudioEngine 常駐，鍵盤透過
 /// Darwin notification 觸發開始/停止。待命時麥克風開著但音訊直接丟棄
 /// （橘點常亮是這個架構的代價）。心跳讓鍵盤知道引擎還活著。
 /// 鍵盤直接錄音時，同一套流程跑在鍵盤行程裡（role 是 keyboard），收音改由 WebMicrophone 提供。
@@ -57,7 +57,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var context: InputContext?
     private var reconnects = 0
     private var lastFailure = ""
-    private var retrying = false       // 正在用保留的錄音重送，每次最長 20 秒
+    private var retrying = false       // 正在用保留的錄音重送，每次最快 10 倍速，15 秒沒有進展就放棄
     private var asrDone = false        // 正式結果到了，或確定不會來
     private var restartAfterDictation = false
 
