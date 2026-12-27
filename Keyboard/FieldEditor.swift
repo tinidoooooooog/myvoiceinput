@@ -305,7 +305,7 @@ final class FieldEditor {
         isWatching = true
         Task { @MainActor in
             // 使用者已經做了別的事，就停在這裡
-            func wanted() -> Bool { self.edits == mine && self.round == round }
+            let wanted = { @MainActor in self.edits == mine && self.round == round }
             let deadline = self.now + 2
             while !nothingYet, wanted(), self.now < deadline, self.look == Look(before: "", after: "") {
                 try? await Task.sleep(for: .milliseconds(12))
@@ -345,10 +345,10 @@ final class FieldEditor {
     private static let blankLines = 6                // 前後都看不到字時，最多往外找幾行
 
     /// 走到最後面，往前讀到開頭，再回到最後面，核對過才刪。
-    private func eraseRest(while wanted: @escaping () -> Bool) async -> (head: String, tail: String, complete: Bool) {
+    private func eraseRest(while wanted: @escaping @MainActor () -> Bool) async -> (head: String, tail: String, complete: Bool) {
         let nothing = ("", "", false)
         let start = now
-        let going = { wanted() && self.now - start < 20 }
+        let going = { @MainActor in wanted() && self.now - start < 20 }
         guard field().hasText else { return ("", "", true) }
         lag = 0.05
 
@@ -428,7 +428,7 @@ final class FieldEditor {
     }
 
     /// 往前一直讀到開頭，只移動游標。blank 是開頭前面可能還有看不到的空行。
-    private func readBack(known: String, enough: Int = .max, while going: () -> Bool) async -> (text: String, blank: Bool)? {
+    private func readBack(known: String, enough: Int = .max, while going: @MainActor () -> Bool) async -> (text: String, blank: Bool)? {
         var text = ""
         while going(), text.count < enough {
             if behind.isEmpty { _ = await settled(max(0.15, lag * 4)) { !$0.before.isEmpty } }
@@ -455,7 +455,7 @@ final class FieldEditor {
     }
 
     /// 大步往後走；走過頭有的 App 停在最後，有的不動，所以越走越小步，直到一格也走不動。
-    private func goToEnd(while going: () -> Bool) async {
+    private func goToEnd(while going: @MainActor () -> Bool) async {
         var jump = 200, blanks = 0
         while going() {
             let seen = look, near = seen.after.utf16.count
