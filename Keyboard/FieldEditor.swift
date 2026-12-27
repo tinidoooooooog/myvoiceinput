@@ -457,19 +457,27 @@ final class FieldEditor {
             place = max(0, stepped ? found - 1 : found)
         }
 
-        var kept = whole.count
-        while kept > 0, wanted() {
-            let count = min(kept, 200), old = look
+        // 整篇都對過了，一次刪完；中途換了輸入框就停
+        let home = documentID()
+        var sent = 0
+        while sent < whole.count, wanted(), documentID() == home {
+            let count = min(whole.count - sent, 100)
             for _ in 0..<count { field().deleteBackward() }
-            kept -= count
-            let left = String(whole[..<kept])
-            let sure = await settled(0.8) { $0 != old && self.fits(left, before: $0.before) }
-            guard sure || fits(left, before: behind) else { break }
+            sent += count
+            try? await Task.sleep(for: .milliseconds(12))
         }
-        let deadline = now + 1
-        while kept == 0, field().hasText, now < deadline { try? await Task.sleep(for: .milliseconds(12)) }
+        guard wanted(), documentID() == home else { return (String(whole[..<place]), String(whole[place...]), false) }
+        // 有的字要刪兩下才會消失，所以看一下前面還剩什麼，剩的就不算刪掉
+        var kept = whole.count - sent
+        if await peek() {
+            let place = look
+            travelled = 0
+            if let left = await readBack(known: "", while: wanted), text.hasPrefix(left.text) { kept = left.text.count }
+            field().adjustTextPosition(byCharacterOffset: -travelled)
+            _ = await settled(0.5) { $0 == place }
+        }
         let cut = max(place, kept)
-        return (String(whole[min(place, kept)..<place]), String(whole[cut...]), kept == 0 && !field().hasText)
+        return (String(whole[min(place, kept)..<place]), String(whole[cut...]), kept == 0)
     }
 
     /// 往前一直讀到開頭，只移動游標。blank 是開頭前面可能還有看不到的空行。

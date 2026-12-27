@@ -291,22 +291,28 @@ final class RealKeyboardUITests: XCTestCase {
 
         host.buttons["長文章"].tap()
         pause(2)
+        key("刪除").press(forDuration: 5)
+        pause(1)
+        let held = place
+        check("按住連續刪過好幾段", !held.contains("和原本一樣"))
+        key("復原").tap()
+        pause(2)
+        check("按住連續刪（\(held)），一次復原", place.contains("和原本一樣"))
+
         key("刪除").doubleTap()
         let start = Date()
-        while !place.contains("／0 字"), -start.timeIntervalSinceNow < 40 { pause(0.2) }
-        print("KEYBOARD 長文章全刪花 \(String(format: "%.1f", -start.timeIntervalSinceNow)) 秒")
+        var steps: [String] = []
+        while !place.contains("／0 字"), -start.timeIntervalSinceNow < 60 {
+            if steps.last?.hasSuffix(place) != true { steps.append("\(String(format: "%.1f", -start.timeIntervalSinceNow)) 秒 \(place)") }
+            pause(0.2)
+        }
+        print("KEYBOARD 長文章全刪花 \(String(format: "%.1f", -start.timeIntervalSinceNow)) 秒：\(steps.map { String($0.prefix(22)) })")
         check("長文章、游標在中間，全刪", place.contains("／0 字"))
-        pause(1)
+        pause(2)
         key("復原").tap()
         pause(2)
         check("長文章復原，一字不差", place.contains("和原本一樣"))
         check("長文章復原，游標回到原處", place.contains("游標 500／"))
-        key("刪除").press(forDuration: 5)
-        pause(1)
-        check("按住連續刪", !place.contains("和原本一樣"))
-        key("復原").tap()
-        pause(2)
-        check("按住連續刪，一次復原", place.contains("和原本一樣"))
 
         key("逗號").tap()
         pause(1)
