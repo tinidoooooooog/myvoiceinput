@@ -28,6 +28,7 @@ final class FieldEditor {
     /// 正在動游標看前面還有沒有字，這時的按鍵先排隊
     private(set) var isPeeking = false
     private var queue: [() -> Void] = []
+    private var hurry = false              // 有人在等，別再等那麼久
     private var dried = false              // 看得到的字剛好被刪光，前面可能還有
     private var edits = 0                  // 每次改動加一；全刪等到一半，使用者做了別的事就停
 
@@ -105,7 +106,7 @@ final class FieldEditor {
 
     func type(_ key: String) {
         guard !isErasing else { return }
-        if isPeeking { return queue.append { [weak self] in self?.type(key) } }
+        if isPeeking { return whenFree { [weak self] in self?.type(key) } }
         begin()
         let old = before()
         var step = Step(base: old, inserted: key, removed: field().selectedText ?? "", after: ahead)
@@ -168,14 +169,15 @@ final class FieldEditor {
     }
 
     /// 刪到一段的開頭時，系統手上沒有字，而且不會自己更新；游標往前動一格再回來，它才會給前一段。
-    /// 回傳前面還有沒有字。limit 是等多久都沒動就當作已經在最前面；有按鍵在排隊時不等那麼久。
+    /// 回傳前面還有沒有字。limit 是等多久都沒動就當作已經在最前面；有別的按鍵或說話在排隊就不等那麼久。
     @discardableResult
     private func peek(_ limit: TimeInterval = 0.4) async -> Bool {
         isPeeking = true
+        hurry = false
         dried = false
         let old = look, start = now
         field().adjustTextPosition(byCharacterOffset: -1)   // 已經在最前面的話，游標不會動
-        while look == old, now - start < (queue.isEmpty ? limit : min(limit, 0.25)) { try? await Task.sleep(for: .milliseconds(12)) }
+        while look == old, now - start < (hurry ? min(limit, 0.25) : limit) { try? await Task.sleep(for: .milliseconds(12)) }
         let more = look != old
         if more {
             field().adjustTextPosition(byCharacterOffset: 1)
@@ -190,7 +192,9 @@ final class FieldEditor {
 
     /// 游標正在動的話，等它回來再做。
     func whenFree(_ action: @escaping () -> Void) {
-        if isPeeking { queue.append(action) } else { action() }
+        guard isPeeking else { return action() }
+        hurry = true
+        queue.append(action)
     }
 
     /// 講進去的一句。
@@ -278,7 +282,7 @@ final class FieldEditor {
 
     func undo() {
         guard canUndo else { return }
-        if isPeeking { return queue.append { [weak self] in self?.undo() } }
+        if isPeeking { return whenFree { [weak self] in self?.undo() } }
         waitingUndos += 1
         if waitingUndos == 1 { tryUndo(until: now + 0.4) }
     }
