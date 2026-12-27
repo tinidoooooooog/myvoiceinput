@@ -96,6 +96,7 @@ final class KeyboardPanelView: UIView {
             return true
         }]
         undoKey.isEnabled = false
+        globeKey.isHidden = true
 
         keys.forEach(addSubview)
         for view in [talk, title, note, putBackButton] { addSubview(view) }
@@ -158,7 +159,7 @@ final class KeyboardPanelView: UIView {
 
         // 有地球鍵時一排七顆，寬度平均一點，小螢幕上每顆仍有 44 點
         let row: [(KeyButton, CGFloat)] = showsGlobe
-            ? [(globeKey, 1), (undoKey, 1), (commaKey, 1), (stopKey, 1), (questionKey, 1), (returnKey, 1.25), (deleteKey, 1)]
+            ? [(globeKey, 1), (undoKey, 1), (commaKey, 1), (stopKey, 1), (questionKey, 1), (returnKey, area.width < 330 ? 1 : 1.25), (deleteKey, 1)]
             : [(undoKey, 1.12), (commaKey, 1), (stopKey, 1), (questionKey, 1), (returnKey, 1.25), (deleteKey, 1.12)]
         let gap: CGFloat = 6
         let unit = (area.width - gap * CGFloat(row.count - 1)) / row.reduce(0) { $0 + $1.1 }
@@ -330,7 +331,7 @@ final class KeyButton: UIControl {
         text.textAlignment = .center
         text.adjustsFontForContentSizeCategory = true
         text.adjustsFontSizeToFitWidth = true
-        text.minimumScaleFactor = 0.8
+        text.minimumScaleFactor = 0.6
         text.baselineAdjustment = .alignCenters
         addSubview(picture)
         addSubview(text)

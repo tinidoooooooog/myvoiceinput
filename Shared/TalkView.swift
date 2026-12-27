@@ -263,7 +263,20 @@ final class TalkView: UIControl {
     private struct Lobe { var level: CGFloat = 0; var shown: CGFloat = 0 }
     private struct Bump { let center, spread, up, down: CGFloat }
 
-    private static let lobeCount = 9
+    /// 聲波的大小都在這裡調，單位是點。
+    private enum WaveSize {
+        static let width: CGFloat = 128        // 說話中
+        static let busyWidth: CGFloat = 102    // 整理中
+        static let startWidth: CGFloat = 24    // 開始時從中間這麼寬長出去
+        static let line: CGFloat = 5.2         // 沒聲音時的細線粗細
+        static let peak: CGFloat = 30          // 波峰高度的基準，上下各乘 0.72 到 1.22，合起來最高約 65
+        static let peakSpread: CGFloat = 0.075 // 波峰胖瘦，佔寬度的比例
+        static let ripple: CGFloat = 7         // 整理中來回走的小鼓起，上下各多這麼高
+        static let rippleSpread: CGFloat = 0.1
+        static let peaks = 5
+    }
+
+    private static let lobeCount = WaveSize.peaks
     private static let lobesPerSecond = 5.2
     /// 最後一個是正在說的，前面的往左流走
     private var lobes = [Lobe](repeating: Lobe(), count: lobeCount + 1)
@@ -271,24 +284,23 @@ final class TalkView: UIControl {
     private var progress = 0.0                 // 正在說的這一格走了多少，0...1
     private var ripple: CGFloat = 0            // 整理中那個小鼓起的大小
     private var modeStart: CFTimeInterval = 0
-    private var reachFrom: CGFloat = 20        // 聲波半寬的動畫
+    private var reachFrom = WaveSize.startWidth / 2        // 聲波半寬的動畫
     private var reachStart: CFTimeInterval = 0
     private var reachTime = TalkView.waveTime
 
     private var link: CADisplayLink?
     private var lastTick: CFTimeInterval = 0
 
-    private var fullReach: CGFloat { max(cover.width / 2 - 14, 20) }
     private func reach(at now: CFTimeInterval) -> CGFloat {
         let t = reachTime > 0 ? min(max((now - reachStart) / reachTime, 0), 1) : 1
-        let target = mode == .processing ? fullReach * 0.55 : fullReach
+        let target = (mode == .processing ? WaveSize.busyWidth : WaveSize.width) / 2
         return reachFrom + (target - reachFrom) * CGFloat(1 - pow(1 - t, 3))
     }
 
     private func waveChanged(fresh: Bool, animated: Bool) {
         let now = CACurrentMediaTime()
         // 從畫面上目前的寬度接著變
-        reachFrom = fresh ? 20 : wave.path.map { $0.boundingBoxOfPath.width / 2 } ?? 20
+        reachFrom = fresh ? WaveSize.startWidth / 2 : wave.path.map { $0.boundingBoxOfPath.width / 2 } ?? WaveSize.startWidth / 2
         reachStart = now + (fresh ? 0.09 : 0)
         reachTime = !animated || reduceMotion ? 0 : mode == .processing ? 0.26 : Self.waveTime
         modeStart = now
@@ -371,21 +383,21 @@ final class TalkView: UIControl {
         let size = cover.size
         guard size.width > 40 else { return }
         let now = CACurrentMediaTime()
-        let scale = min(1, size.height / 252)
         var bumps: [Bump] = []
         for (slot, lobe) in lobes.enumerated() where lobe.shown > 0.004 {
             let age = CGFloat(Self.lobeCount - slot), index = newest - Self.lobeCount + slot
             let center = reduceMotion ? (CGFloat(slot) + 0.5) / CGFloat(lobes.count)
                 : 1 - (age + CGFloat(progress) + 0.4) / CGFloat(Self.lobeCount)
-            let height = lobe.shown * 76 * scale
-            bumps.append(Bump(center: center, spread: 0.045,
+            let height = lobe.shown * WaveSize.peak
+            bumps.append(Bump(center: center, spread: WaveSize.peakSpread,
                               up: height * (0.72 + 0.5 * Self.noise(index)), down: height * (0.72 + 0.5 * Self.noise(index + 50))))
         }
         if ripple > 0.01 {
             let t = max(0, now - modeStart - 0.2)
-            bumps.append(Bump(center: 0.5 + 0.36 * CGFloat(sin(t / 0.24)), spread: 0.07, up: 15 * ripple, down: 15 * ripple))
+            bumps.append(Bump(center: 0.5 + 0.36 * CGFloat(sin(t / 0.24)), spread: WaveSize.rippleSpread,
+                              up: WaveSize.ripple * ripple, down: WaveSize.ripple * ripple))
         }
-        wave.path = Self.wavePath(center: CGPoint(x: size.width / 2, y: size.height * 124 / 252), reach: reach(at: now), bumps: bumps)
+        wave.path = Self.wavePath(center: CGPoint(x: size.width / 2, y: size.height / 2), reach: reach(at: now), bumps: bumps)
     }
 
     /// 和圖示同一種畫法：幾個鼓起的波峰連成一整塊，兩端收尖。
@@ -397,7 +409,7 @@ final class TalkView: UIControl {
         for i in 0...count {
             let t = CGFloat(i) / CGFloat(count)
             let edge = pow(sin(min(1, min(t, 1 - t) / 0.085) * .pi / 2), 0.9)
-            var up: CGFloat = 3.4, down: CGFloat = 3.4
+            var up = WaveSize.line / 2, down = WaveSize.line / 2
             for bump in bumps {
                 let d = (t - bump.center) / bump.spread
                 guard abs(d) < 3.5 else { continue }

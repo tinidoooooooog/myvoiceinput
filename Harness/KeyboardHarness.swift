@@ -243,6 +243,7 @@ final class HarnessController: UIViewController {
 
         await keyboardFollowUps()
         await transitionTests()
+        await contextProbe()
         await deleteTests()
         await undoTests()
         await strictFieldTests()
@@ -555,6 +556,32 @@ final class HarnessController: UIViewController {
         check("全刪後換到另一個空的輸入框，不會把字寫過去", could && other.text == "" && field.text == "" && panel?.canUndo == false)
         other.text = "別的對話"
         await fill(before)
+    }
+
+    /// 系統在每個游標位置到底給鍵盤哪些文字；移動和刪除之後多久看得到。
+    private func contextProbe() async {
+        let text = "第一句話。第二句話，還沒完\n第二行😀\n\n\n第五行沒有句號" + String(repeating: "很長", count: 200) + "。最後一句\n結尾\n"
+        await fill(text)
+        let proxy = field.keyboard.textDocumentProxy
+        func show(_ text: String?) -> String {
+            guard let text else { return "nil" }
+            return text.count > 24 ? "\(text.count)字 \(String(text.prefix(8)).debugDescription)…\(String(text.suffix(8)).debugDescription)" : text.debugDescription
+        }
+        let ends = (text as NSString)
+        var places = Array(0...26) + [200, 300, 400, 440, ends.length - 6, ends.length - 4, ends.length - 3, ends.length - 1, ends.length]
+        places.removeAll { $0 > ends.length }
+        for place in places {
+            field.selectedRange = NSRange(location: place, length: 0)
+            await wait(0.12)
+            results.append("看得到 \(place)：前 \(show(proxy.documentContextBeforeInput))｜後 \(show(proxy.documentContextAfterInput))")
+        }
+        for offset in [-1, -4, 1, 3, -500, 900] {
+            let old = field.selectedRange.location, before = proxy.documentContextBeforeInput, start = CACurrentMediaTime()
+            proxy.adjustTextPosition(byCharacterOffset: offset)
+            while proxy.documentContextBeforeInput == before, CACurrentMediaTime() - start < 0.5 { await wait(0.002) }
+            results.append("看得到 移動 \(offset)：\(old)→\(field.selectedRange.location)，\(Int((CACurrentMediaTime() - start) * 1000)) 毫秒後 前 \(show(proxy.documentContextBeforeInput))｜後 \(show(proxy.documentContextAfterInput))")
+        }
+        await fill("")
     }
 
     /// 別的 App 給鍵盤的資訊比較少，也比較慢：用假的輸入框模擬。
@@ -1629,7 +1656,10 @@ final class HarnessController: UIViewController {
 
     private var talkKey: TalkView? { find(TalkView.self) }
     private func tapMic() { talkKey?.onTap?() }
-    private func key(_ label: String) -> KeyButton? { find(KeyButton.self) { $0.accessibilityLabel == label } }
+    private func key(_ label: String) -> KeyButton? {
+        let name = ["，": "逗號", "。": "句號", "？": "問號"][label] ?? label
+        return find(KeyButton.self) { $0.accessibilityLabel == name }
+    }
     /// 和手指點一下一樣：能按的時候才有反應
     private func press(_ label: String) {
         guard let key = key(label), key.isEnabled else { return }
