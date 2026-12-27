@@ -43,6 +43,7 @@ final class FieldEditor {
     private var document: UUID?
 
     private var editedAt: TimeInterval = 0
+    private var grace: TimeInterval = 0.7  // 改完之後多久內的通知算自己造成的；一次刪很多字，通知會晚到
     private var model = ""                 // 剛改完，游標前應該是什麼
     private var stale: Set<String> = []    // 改之前的樣子；讀到這些代表系統還沒更新
     private var deleting = false           // 最後一步是同一輪的連續刪除
@@ -79,6 +80,7 @@ final class FieldEditor {
         stale.remove(text)
         model = text
         editedAt = now
+        grace = 0.7
         document = documentID()
         mismatchSince = nil
     }
@@ -276,7 +278,7 @@ final class FieldEditor {
 
     /// 輸入框被別人改過。空的輸入框看不出是不是換了對話，只要不是自己改的就不再復原。
     func hostChanged() {
-        guard !isErasing, !isWatching, now - editedAt > 0.7, behind.isEmpty, ahead.isEmpty, canUndo || canPutBack else { return }
+        guard !isErasing, !isWatching, now - editedAt > grace, behind.isEmpty, ahead.isEmpty, canUndo || canPutBack else { return }
         clear()
     }
 
@@ -376,6 +378,7 @@ final class FieldEditor {
             if !(shown + first).isEmpty { self.steps.removeLast() }
             if found || !(shown + first).isEmpty {
                 self.push(Step(base: self.behind, removed: rest.head + shown + first, tail: rest.tail, after: self.ahead), from: [])
+                self.grace = 0.7 + min(10, 0.02 * Double(rest.head.count + rest.tail.count))
             }
             self.onChange()
             if rest.complete { self.onSaid("已全部刪除") } else { self.onProblem("有些字讀不到，沒有刪") }
