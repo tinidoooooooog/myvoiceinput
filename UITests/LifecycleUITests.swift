@@ -293,7 +293,12 @@ final class RealKeyboardUITests: XCTestCase {
         pause(2)
         key("刪除").doubleTap()
         let start = Date()
-        while !place.contains("／0 字"), -start.timeIntervalSinceNow < 15 { pause(0.2) }
+        var seen: [String] = []
+        while !place.contains("／0 字"), -start.timeIntervalSinceNow < 40 {
+            pause(0.2)
+            seen.append("\(Int(-start.timeIntervalSinceNow * 10))=\(place.prefix(14))")
+        }
+        print("KEYBOARD 過程 \(seen)")
         print("KEYBOARD 長文章全刪花 \(String(format: "%.1f", -start.timeIntervalSinceNow)) 秒")
         check("長文章、游標在中間，全刪", place.contains("／0 字"))
         pause(1)

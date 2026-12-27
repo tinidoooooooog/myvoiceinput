@@ -42,7 +42,8 @@ final class FieldEditor {
     private var waitingUndos = 0
     private var mismatchSince: TimeInterval?
     private var round = 0                  // 換輸入框就加一，還在跑的全刪會停下來
-    private var lag: TimeInterval = 0.1    // 全刪時，移動游標後多久才讀得到新的文字
+    private var travelled = 0              // 全刪時游標走了多遠，讀不到要走回去
+    private var lag: TimeInterval = 0.05    // 全刪時，移動游標後多久才讀得到新的文字
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     private static let marks: Set<Character> = ["，", "。", "？"]
@@ -310,13 +311,39 @@ final class FieldEditor {
     private var look: Look { Look(before: behind, after: ahead) }
     private static let blankLines = 6                // 前後都看不到字時，最多往外找幾行
 
-    /// 走到最後面，往前讀到開頭，再回到最後面，核對過才刪。
+    /// 看得到的先刪，短句馬上就清空；還有剩才去讀看不到的部分。
     private func erase(while wanted: @escaping () -> Bool) async -> (head: String, tail: String, complete: Bool) {
+        Self.trace = []
+        let start = now
+        var shown = behind
+        if shown.first == "\u{FFFD}" { shown.removeFirst() }
+        for _ in shown { field().deleteBackward() }
+        mark("刪 \(shown.count)", start)
+        _ = await settled(1, steady: 12) { _ in true }   // 等系統真的刪完，不能拿刪到一半的樣子往下讀
+        mark("等完", start)
+        guard wanted() else { return ("", "", false) }
+        if !field().hasText, look == Look(before: "", after: "") { return (shown, "", true) }
+        let place = look
+        travelled = 0
+        let rest = await eraseRest(while: wanted)
+        mark("其餘 \(rest.head.count)+\(rest.tail.count)", start)
+        if (rest.head + rest.tail).isEmpty, look != place, wanted() {
+            field().adjustTextPosition(byCharacterOffset: -travelled)
+            _ = await settled(0.5) { $0 == place }
+        }
+        return (rest.head + shown, rest.tail, rest.complete)
+    }
+
+    static var trace: [String] = []
+    private func mark(_ what: String, _ start: TimeInterval) { Self.trace.append("\(what)@\(Int((now - start) * 1000))") }
+
+    /// 走到最後面，往前讀到開頭，再回到最後面，核對過才刪。
+    private func eraseRest(while wanted: @escaping () -> Bool) async -> (head: String, tail: String, complete: Bool) {
         let nothing = ("", "", false)
         let start = now
         let going = { wanted() && self.now - start < 20 }
         guard field().hasText else { return ("", "", true) }
-        lag = 0.1
+        lag = 0.05
 
         // 記住游標旁邊的文字，之後才知道要放回哪裡
         var beside = look, stepped = false
@@ -339,12 +366,14 @@ final class FieldEditor {
                     found = await move(1) == .seen
                 }
                 guard found else {
-                    field().adjustTextPosition(byCharacterOffset: -Self.blankLines)
+                    travelled = Self.blankLines   // 往前那幾步原本就走不動
                     return nothing
                 }
             }
+            mark("旁邊", start)
             await goToEnd(while: going)
         }
+        mark("到底", start)
         _ = await settled(0.3, steady: 8) { _ in true }
 
         guard let (read, blank) = await readBack(known: "", while: going) else { return nothing }
@@ -363,6 +392,7 @@ final class FieldEditor {
                 passed = count
             }
         }
+        mark("讀完 \(text.count)", start)
         let whole = Array(text)
         guard !whole.isEmpty, wanted() else { return nothing }
         let rest = String(whole.dropFirst(passed)).utf16.count
@@ -383,6 +413,7 @@ final class FieldEditor {
             let count = min(kept, 200), old = look
             for _ in 0..<count { field().deleteBackward() }
             kept -= count
+            mark("刪到 \(kept)", start)
             let left = String(whole[..<kept])
             let sure = await settled(0.8) { $0 != old && self.fits(left, before: $0.before) }
             guard sure || fits(left, before: behind) else { break }
@@ -397,7 +428,7 @@ final class FieldEditor {
     private func readBack(known: String, enough: Int = .max, while going: () -> Bool) async -> (text: String, blank: Bool)? {
         var text = ""
         while going(), text.count < enough {
-            if behind.isEmpty { _ = await settled(max(0.2, lag * 4)) { !$0.before.isEmpty } }
+            if behind.isEmpty { _ = await settled(max(0.15, lag * 4)) { !$0.before.isEmpty } }
             var near = behind
             if near.first == "\u{FFFD}" { near.removeFirst() }   // 剛好切在表情符號中間，留給下一段
             if !near.isEmpty {
@@ -443,6 +474,7 @@ final class FieldEditor {
     /// 走一步，等畫面真的停下來，回傳有沒有動。
     private func step(_ offset: Int) async -> Bool {
         let old = look
+        travelled += offset
         field().adjustTextPosition(byCharacterOffset: offset)
         if await settled(min(0.5, max(0.15, lag * 4)), { $0 != old }) { _ = await settled(0.4, steady: 9) { _ in true } }
         return look != old
@@ -450,6 +482,7 @@ final class FieldEditor {
 
     private func move(_ offset: Int, _ fine: (Look) -> Bool = { _ in true }) async -> Move {
         let old = look, start = now
+        travelled += offset
         field().adjustTextPosition(byCharacterOffset: offset)
         if await settled(min(0.5, max(0.15, lag * 4)), { $0 != old && fine($0) }) {
             lag = now - start

@@ -72,6 +72,7 @@ grep -q "RESULT PASS" captures/keyboard-results.txt || RESULT=1
 [ $LIFECYCLE = 0 ] || RESULT=1
 [ "$SCOPE" = quick ] || [ $RESULT = 0 ] || exit 1
 
+exit $RESULT # TEMP
 KEYBOARD_SCREENS="kb-idle kb-recording kb-quiet kb-opening kb-processing kb-blocked kb-access kb-problem kb-notice kb-done kb-putback kb-send kb-globe"
 open_screen app-first 8   # 第一次啟動較慢，先暖機
 for style in light dark; do

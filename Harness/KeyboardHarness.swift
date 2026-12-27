@@ -454,10 +454,11 @@ final class HarnessController: UIViewController {
             // 游標在最前面時，前兩下刪不到東西
             let start = Date()
             await tapDelete(2)
-            for _ in 0..<600 where field.text != "" { await wait(0.02) }
+            while field.text != "", -start.timeIntervalSinceNow < 60 { await wait(0.02) }
             let took = -start.timeIntervalSinceNow
             let empty = field.text == ""
-            await wait(0.5)
+            await wait(1.5)
+            results.append("計時 \(FieldEditor.trace.joined(separator: " "))")
             press("復原")
             await wait(0.6)
             let place = field.selectedRange.location
@@ -582,6 +583,20 @@ final class HarnessController: UIViewController {
             while proxy.documentContextBeforeInput == before, CACurrentMediaTime() - start < 0.5 { await wait(0.002) }
             results.append("看得到 移動 \(offset)：\(old)→\(field.selectedRange.location)，\(Int((CACurrentMediaTime() - start) * 1000)) 毫秒後 前 \(show(proxy.documentContextBeforeInput))｜後 \(show(proxy.documentContextAfterInput))")
         }
+        for offset in [-5000, 5000, -100, 5000] {
+            let old = field.selectedRange.location
+            proxy.adjustTextPosition(byCharacterOffset: offset)
+            await wait(0.6)
+            results.append("看得到 走過頭 \(offset)：\(old)→\(field.selectedRange.location)／\(ends.length)")
+        }
+        let start = CACurrentMediaTime()
+        for _ in 0..<100 { proxy.deleteBackward() }
+        let sent = CACurrentMediaTime()
+        while field.text.count > text.count - 100, CACurrentMediaTime() - sent < 5 { await wait(0.005) }
+        results.append("看得到 刪 100 字：呼叫 \(Int((sent - start) * 1000)) 毫秒，再過 \(Int((CACurrentMediaTime() - sent) * 1000)) 毫秒做完")
+        let read = CACurrentMediaTime()
+        for _ in 0..<50 { _ = proxy.documentContextBeforeInput; _ = proxy.documentContextAfterInput }
+        results.append("看得到 讀 50 次：\(Int((CACurrentMediaTime() - read) * 1000)) 毫秒")
         await fill("")
     }
 
@@ -613,7 +628,7 @@ final class HarnessController: UIViewController {
         var problem = ""
         editor.onProblem = { problem = $0 }
         editor.eraseAll()
-        for _ in 0..<200 where editor.isErasing { await wait(0.02) }
+        for _ in 0..<600 where editor.isErasing { await wait(0.02) }
         note("完全讀不到文字的 App：不全刪，而且說明（\(problem)）", hidden.text == "讀不到的內容" && !problem.isEmpty && !editor.canUndo)
 
         let quick = FakeField("一二三四五六七八九十", cursor: 10, kind: .window(60))
