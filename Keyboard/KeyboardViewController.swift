@@ -79,15 +79,14 @@ class KeyboardViewController: UIInputViewController {
             self?.touchedSinceInsert = true
             self?.editor.delete(continuing: $0)
         }
-        panel.onEraseAll = { [weak self] in
+        panel.onHoldDelete = { [weak self] in
             self?.touchedSinceInsert = true
-            self?.editor.eraseAll()
+            self?.editor.hold(fast: $0)
         }
         editor.onChange = { [weak self] in
             guard let self else { return }
             self.panel.canUndo = self.editor.canUndo
             self.panel.canPutBack = self.editor.canPutBack
-            self.panel.debug(FieldEditor.debug) // TEMP
         }
         editor.onSaid = { [weak self] in self?.panel.announce($0) }
         editor.onProblem = { [weak self] in self?.finishProblem($0) }
@@ -238,8 +237,8 @@ class KeyboardViewController: UIInputViewController {
         let standby = SharedStore.engineAlive   // 待命開著就照舊由主 App 錄，不會兩邊同時錄
         guard standby || canRecordHere else { showIdle(); return }
         if editor.isPeeking { return editor.whenFree { [weak self] in if self?.isRecording == false { self?.startRecording() } } }
-        // 收尾只有幾百毫秒，這時重錄會讓上一句遺失；全刪到一半也先讓它刪完
-        if isWaiting && insertedTranscript.isEmpty || editor.isErasing { return }
+        // 收尾只有幾百毫秒，這時重錄會讓上一句遺失
+        if isWaiting && insertedTranscript.isEmpty { return }
         cancelSettle()
         previousSessionID = SharedStore.loadState().sessionID
         let unfinished = isWaiting && cursorFollows(insertedTranscript)

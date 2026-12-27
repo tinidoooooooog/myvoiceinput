@@ -398,6 +398,18 @@ final class HarnessController: UIViewController {
         }
     }
 
+    /// 和手指按住一樣，用按鍵自己的計時。done 成立就放開，回傳按了幾秒。
+    @discardableResult
+    private func holdDelete(atMost limit: Double, until done: () -> Bool = { false }) async -> Double {
+        guard let key = key("刪除") else { return 0 }
+        let start = Date()
+        _ = key.beginTracking(UITouch(), with: nil)
+        while !done(), -start.timeIntervalSinceNow < limit { await wait(0.02) }
+        let took = -start.timeIntervalSinceNow
+        key.endTracking(nil, with: nil)
+        return took
+    }
+
     private func deleteTests() async {
         let text = "早安，今天👨‍👩‍👧好"
         await fill(text)
@@ -408,12 +420,15 @@ final class HarnessController: UIViewController {
         await wait(0.3)
         check("刪字可以復原", field.text == text && panel?.canUndo == false)
 
-        await tapDelete(3)
-        await wait(0.8)
-        check("連點三下只刪三個字", field.text == "早安，今")
-        press("復原")
-        await wait(0.3)
-        check("一輪連點一次復原", field.text == text && panel?.canUndo == false)
+        for times in [2, 3, 5] {
+            await tapDelete(times, gap: 0.04)
+            let atOnce = field.text
+            await wait(1)
+            check("快點 \(times) 下，馬上剛好刪 \(times) 個字", atOnce == String(text.dropLast(times)) && field.text == atOnce)
+            press("復原")
+            await wait(0.4)
+            check("快點 \(times) 下，一次復原", field.text == text && panel?.canUndo == false)
+        }
 
         await tapDelete(2, gap: 0.5)
         await wait(0.8)
@@ -423,60 +438,48 @@ final class HarnessController: UIViewController {
         await wait(0.5)
         check("連按兩次復原，退回兩步", field.text == text)
 
-        key("刪除")?.onPress?()
-        for _ in 0..<4 { await wait(0.07); key("刪除")?.onHold?() }
-        key("刪除")?.onRelease?()
-        await wait(0.6)
-        check("按住連續刪", field.text == "早安")
-        press("復原")
-        await wait(0.3)
-        check("按住刪的一次復原", field.text == text)
-
-        // 按住一路刪過好幾段
-        let lines = "第一段的開頭。後面\n\n第二段有一些字😀\n第三段，也有一些字\n第四段"
-        await fill(lines)
-        key("刪除")?.onPress?()
-        for _ in 0..<30 { await wait(0.07); key("刪除")?.onHold?() }
-        key("刪除")?.onRelease?()
-        await wait(1)
-        let left = field.text ?? ""
-        press("復原")
-        await wait(0.6)
-        check("按住刪過好幾段（剩 \(left.count) 字），一次復原", left == String(lines.dropLast(31)) && field.text == lines)
-        await fill(text)
-
-        await tapDelete(2)
-        await wait(0.1)
-        press("，")
-        await wait(0.6)
-        check("連點兩下後馬上按別的鍵，不會全刪", field.text == "早安，今天，")
-
-        await fill(text)
-        await tapDelete(2)
-        await wait(0.8)
-        check("剛好連點兩下，全部刪掉", field.text == "" && panel?.canUndo == true)
+        await holdDelete(atMost: 5) { self.field.text == "" }
         await wait(1.5)
+        check("按住清空短訊息", field.text == "" && panel?.canUndo == true)
         press("復原")
         await wait(0.4)
-        check("全刪可以復原", field.text == text)
+        check("短訊息一次復原", field.text == text && panel?.canUndo == false)
+
+        let message = "明天下午三點開會，記得帶筆電跟上次的資料。如果來不及的話，先跟小王說一聲，他會幫你留位子。\n另外停車場在整修，要停隔壁那棟😀，走過來大概五分鐘，早一點出門比較保險，謝謝大家，到時候見，有問題再打給我。"
+        await fill(message)
+        let took = await holdDelete(atMost: 10) { self.field.text == "" }
+        await wait(1)
+        let cleared = field.text == ""
+        press("復原")
+        await wait(0.5)
+        check("按住清空 \(message.count) 字（\(String(format: "%.1f", took)) 秒），復原後一字不差", cleared && field.text == message && took < 4)
 
         let long = (1...20).map { "第\($0)段：這是一段比較長的文字，用來確認整篇都讀得到、刪得掉，也放得回來。😀\n" }.joined() + "\n\n結尾"
-        for cursor in [(long as NSString).length, 700, 0] {
+        for cursor in [(long as NSString).length, 700] {
+            let tail = (long as NSString).substring(from: cursor), head = (long as NSString).substring(to: cursor)
             await fill(long, cursor: cursor)
-            // 游標在最前面時，前兩下刪不到東西
-            let start = Date()
-            await tapDelete(2)
-            while field.text != "", -start.timeIntervalSinceNow < 60 { await wait(0.02) }
-            let took = -start.timeIntervalSinceNow
-            let empty = field.text == ""
-            await wait(0.5)
-            for _ in 0..<100 where panel?.canUndo != true { await wait(0.05) }
+            await holdDelete(atMost: 1.8)
+            let stopped = field.text ?? ""
+            await wait(1)
+            let left = String(stopped.dropLast(tail.count))
+            check("按到一半放開（剩 \(left.count) 字），馬上停、後面不動",
+                  field.text == stopped && stopped.hasSuffix(tail) && head.hasPrefix(left) && left.count < head.count - 8)
             press("復原")
             await wait(0.6)
-            let place = field.selectedRange.location
-            check("全刪 \(long.count) 字、游標在 \(cursor)（\(String(format: "%.1f", took)) 秒），復原後一字不差、游標回到 \(place)",
-                  empty && field.text == long && place == cursor)
+            check("按到一半的，一次復原、游標回到原位", field.text == long && field.selectedRange.location == cursor)
+
+            let took = await holdDelete(atMost: 60) { self.field.text == tail }
+            await wait(1.5)
+            let only = field.text == tail
+            press("復原")
+            await wait(0.6)
+            check("按住刪完前面 \(head.count) 字（\(String(format: "%.1f", took)) 秒），後面不動，復原後一字不差、游標回到原位",
+                  only && field.text == long && field.selectedRange.location == cursor)
         }
+        await fill(long, cursor: 0)
+        await holdDelete(atMost: 1.5)
+        await wait(0.5)
+        check("游標在最前面，按住什麼都不動", field.text == long && field.selectedRange.location == 0)
     }
 
     private func undoTests() async {
@@ -520,16 +523,15 @@ final class HarnessController: UIViewController {
         await wait(0.6)
         await tapDelete(1)
         await wait(0.6)
-        await tapDelete(2)
-        for _ in 0..<100 where field.text != "" { await wait(0.02) }
-        await wait(0.3)
+        await holdDelete(atMost: 20) { self.field.text == "" }
+        await wait(1)
         var seen: [String] = []
         for _ in 0..<4 {
             press("復原")
             await wait(0.4)
             seen.append(field.text)
         }
-        check("一路復原：全刪、刪字、標點、整句｜\(seen)", seen == [before + refined, before + refined + "，", before + refined, before])
+        check("一路復原：按住清空、刪字、標點、整句｜\(seen)", seen == [before + refined, before + refined + "，", before + refined, before])
 
         await fill("你好")
         press("，")
@@ -559,7 +561,7 @@ final class HarnessController: UIViewController {
         check("游標移走就不能復原", field.text == "前面的字後面的字，" && panel?.canUndo == false)
 
         await fill("清空之後")
-        await tapDelete(2)
+        await holdDelete(atMost: 5) { self.field.text == "" }
         await wait(1.8)
         let could = panel?.canUndo == true
         other.text = ""
@@ -567,41 +569,49 @@ final class HarnessController: UIViewController {
         await wait(1.5)
         press("復原")
         await wait(0.5)
-        check("全刪後換到另一個空的輸入框，不會把字寫過去", could && other.text == "" && field.text == "" && panel?.canUndo == false)
+        check("清空後換到另一個空的輸入框，不會把字寫過去", could && other.text == "" && field.text == "" && panel?.canUndo == false)
         other.text = "別的對話"
         await fill(before)
     }
 
     /// 別的 App 給鍵盤的資訊比較少，也比較慢：用假的輸入框模擬。
     private func strictFieldTests() async {
-        let text = "第一段有一些字，後面還有。\n\n第三段👍🏽在這裡\n" + String(repeating: "哈", count: 300) + "\n最後一段"
+        let varied = (1...12).map { "第\($0)句有一點長😀，" }.joined()
         for (name, kind) in [("只看得到這一行", FakeField.Kind.line), ("只看得到前後 60 個字", .window(60))] {
-            for cursor in [text.count, 20] {
-                let fake = FakeField(text, cursor: cursor, kind: kind)
-                let id = UUID()
-                let editor = FieldEditor(field: { fake }, documentID: { id })
-                var problem = ""
-                editor.onProblem = { problem = $0 }
-                editor.delete(continuing: false)
-                editor.delete(continuing: true)
-                await wait(0.26)
-                editor.eraseAll()
-                for _ in 0..<1200 where editor.isErasing || editor.isWatching { await wait(0.02) }
-                let left = fake.text
-                editor.undo()
-                await wait(1)
-                results.append("\(left.isEmpty && fake.text == text && fake.cursor == cursor && problem.isEmpty ? "ok  " : "FAIL") 全刪再復原，\(name)、每次慢 60 毫秒、游標在 \(cursor)"
-                    + (left.isEmpty && fake.text == text && fake.cursor == cursor ? "" : "｜剩 \(left.debugDescription)｜復原後 \(fake.text.debugDescription)｜游標 \(fake.cursor)｜\(problem)"))
+            for (what, middle) in [("一般文章", varied), ("一長串一樣的字", String(repeating: "哈", count: 300))] {
+                let text = "第一段有一些字，後面還有。\n\n第三段👍🏽在這裡\n" + middle + "\n最後一段"
+                for (cursor, seconds) in [(text.count, 40.0), (20, 40), (text.count, 1.6)] {
+                    let fake = FakeField(text, cursor: cursor, kind: kind)
+                    let id = UUID()
+                    let editor = FieldEditor(field: { fake }, documentID: { id })
+                    let tail = String(text.dropFirst(cursor)), start = Date()
+                    var changed = start, last = fake.text
+                    editor.delete(continuing: false)
+                    await wait(0.42)
+                    while -start.timeIntervalSinceNow < seconds, -changed.timeIntervalSinceNow < 3, fake.text != tail {
+                        editor.hold(fast: -start.timeIntervalSinceNow >= 1)
+                        await wait(0.07)
+                        if fake.text != last { (last, changed) = (fake.text, Date()) }
+                    }
+                    let took = -start.timeIntervalSinceNow
+                    await wait(1)
+                    let left = fake.text
+                    editor.undo()
+                    await wait(1)
+                    // 一長串一樣的字分不出刪到第幾個，可以提早停，但不能少字
+                    let done = seconds < 10 || left == tail || middle != varied
+                    let ok = done && left.hasSuffix(tail) && left.count < text.count - 8 && fake.text == text && fake.cursor == cursor
+                    results.append("\(ok ? "ok  " : "FAIL") 按住刪再復原，\(name)、\(what)、每次慢 60 毫秒、游標在 \(cursor)、\(String(format: "%.1f", took)) 秒、剩 \(left.count - tail.count) 字"
+                        + (ok ? "" : "｜剩 \(left.debugDescription)｜復原後 \(fake.text.debugDescription)｜游標 \(fake.cursor)"))
+                }
             }
         }
 
         let hidden = FakeField("讀不到的內容", cursor: 6, kind: .nothing)
         let editor = FieldEditor(field: { hidden }, documentID: { nil })
-        var problem = ""
-        editor.onProblem = { problem = $0 }
-        editor.eraseAll()
-        for _ in 0..<600 where editor.isErasing || editor.isWatching { await wait(0.02) }
-        note("完全讀不到文字的 App：不全刪，而且說明（\(problem)）", hidden.text == "讀不到的內容" && !problem.isEmpty && !editor.canUndo)
+        editor.delete(continuing: false)
+        for _ in 0..<20 { editor.hold(fast: true); await wait(0.03) }
+        note("完全讀不到文字的 App：按住只刪第一下那個字", hidden.text == "讀不到的內" && !editor.canUndo)
 
         let quick = FakeField("一二三四五六七八九十", cursor: 10, kind: .window(60))
         let fast = FieldEditor(field: { quick }, documentID: { nil })
@@ -1757,6 +1767,5 @@ final class HarnessController: UIViewController {
     private func press(_ label: String) {
         guard let key = key(label), key.isEnabled else { return }
         key.onPress?()
-        key.onRelease?()
     }
 }

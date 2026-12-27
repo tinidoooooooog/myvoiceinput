@@ -265,12 +265,14 @@ final class RealKeyboardUITests: XCTestCase {
         key("復原").tap()
         pause(1)
         check("刪字復原", value(article) == "早安今天好")
-        key("刪除").tap(withNumberOfTaps: 3, numberOfTouches: 1)
-        pause(1.5)
-        check("連點三下刪三字", value(article) == "早安")
-        key("復原").tap()
-        pause(1)
-        check("連點三下復原", value(article) == "早安今天好")
+        for (times, left) in [(2, "早安今"), (3, "早安"), (5, "")] {
+            key("刪除").tap(withNumberOfTaps: times, numberOfTouches: 1)
+            pause(1.5)
+            check("快點 \(times) 下刪 \(times) 個字", value(article) == left)
+            key("復原").tap()
+            pause(1)
+            check("快點 \(times) 下復原", value(article) == "早安今天好")
+        }
         key("逗號").tap()
         pause(0.6)
         key("句號").tap()
@@ -281,39 +283,31 @@ final class RealKeyboardUITests: XCTestCase {
         key("復原").tap()
         pause(1)
         check("換行復原", value(article) == "早安今天好。")
-        key("刪除").doubleTap()
+        key("刪除").press(forDuration: 2)
         pause(2)
-        check("連點兩下全刪", value(article) == "")
-        picture("編輯-全刪")
+        check("按住清空短訊息", value(article) == "")
+        picture("編輯-清空")
         key("復原").tap()
         pause(1)
-        check("全刪復原", value(article) == "早安今天好。")
+        check("短訊息復原", value(article) == "早安今天好。")
 
         host.buttons["長文章"].tap()
         pause(2)
-        key("刪除").press(forDuration: 5)
-        pause(1)
-        let held = place
-        check("按住連續刪過好幾段", !held.contains("和原本一樣"))
+        key("刪除").press(forDuration: 2)
+        let released = place
+        pause(1.5)
+        check("按住 2 秒放開（\(released)），馬上停", place == released && !released.contains("和原本一樣"))
         key("復原").tap()
         pause(2)
-        check("按住連續刪（\(held)），一次復原", place.contains("和原本一樣"))
+        check("按到一半的，一次復原", place.contains("和原本一樣") && place.contains("游標 500／"))
 
-        key("刪除").doubleTap()
-        let start = Date()
-        var steps: [String] = []
-        while !place.contains("／0 字"), -start.timeIntervalSinceNow < 60 {
-            if steps.last?.hasSuffix(place) != true { steps.append("\(String(format: "%.1f", -start.timeIntervalSinceNow)) 秒 \(place)") }
-            pause(0.2)
-        }
-        print("KEYBOARD 長文章全刪花 \(String(format: "%.1f", -start.timeIntervalSinceNow)) 秒：\(steps.map { String($0.prefix(22)) })")
-        check("長文章、游標在中間，全刪", place.contains("／0 字"))
+        // 前面 500 個字全部刪完；後面不動
+        key("刪除").press(forDuration: 25)
         pause(2)
+        check("按住刪完游標前面，後面不動", place.contains("游標 0／667 字"))
         key("復原").tap()
         pause(2)
-        print("KEYBOARD 除錯 \(key("復原").value ?? "")") // TEMP
-        check("長文章復原，一字不差", place.contains("和原本一樣"))
-        check("長文章復原，游標回到原處", place.contains("游標 500／"))
+        check("長文章復原，一字不差、游標回到原處", place.contains("和原本一樣") && place.contains("游標 500／"))
 
         key("逗號").tap()
         pause(1)

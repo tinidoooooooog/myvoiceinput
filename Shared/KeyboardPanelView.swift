@@ -23,7 +23,8 @@ final class KeyboardPanelView: UIView {
     var onType: ((String) -> Void)?
     /// true 是和上一下同一輪：連點或按住
     var onDelete: ((Bool) -> Void)?
-    var onEraseAll: (() -> Void)?
+    /// 按住刪除鍵時一直叫；true 是按了一秒以上，一次刪一小段
+    var onHoldDelete: ((Bool) -> Void)?
 
     let talk = TalkView()
     let globeKey = KeyButton(.icon(.globe), label: "下一個鍵盤")
@@ -88,13 +89,9 @@ final class KeyboardPanelView: UIView {
         stopKey.onPress = { [weak self] in self?.press { $0.onType?("。") } }
         questionKey.onPress = { [weak self] in self?.press { $0.onType?("？") } }
         returnKey.onPress = { [weak self] in self?.press { $0.onType?("\n") } }
-        deleteKey.onPress = { [weak self] in self?.deletePressed(held: false) }
-        deleteKey.onHold = { [weak self] in self?.deletePressed(held: true) }
-        deleteKey.onRelease = { [weak self] in self?.deleteReleased() }
-        deleteKey.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "全部刪除") { [weak self] _ in
-            self?.press { $0.onEraseAll?() }
-            return true
-        }]
+        deleteKey.onPress = { [weak self] in self?.deletePressed() }
+        deleteKey.onHold = { [weak self] in self?.deleteHeld() }
+        deleteKey.accessibilityHint = "點一下刪一個字，按住會連續刪，放開就停"
         undoKey.isEnabled = false
         globeKey.isHidden = true
 
@@ -106,43 +103,23 @@ final class KeyboardPanelView: UIView {
         didSet { globeKey.isHidden = !showsGlobe; setNeedsLayout() }
     }
 
-    // MARK: - 刪除：點一下一字、按住連刪、剛好兩下全刪
+    // MARK: - 刪除：點一下一字，按住連刪
 
-    static let doubleTapGap = 0.32, eraseDelay = 0.26
-    private var deleteTaps = 0
     private var lastDelete: TimeInterval = 0
-    private var eraseTimer: Timer?
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    private func deletePressed(held: Bool) {
-        eraseTimer?.invalidate()
-        let now = ProcessInfo.processInfo.systemUptime
-        let continuing = held || now - lastDelete <= Self.doubleTapGap
+    private func deletePressed() {
+        let continuing = now - lastDelete <= 0.32   // 連點算同一輪，復原時一次退回
         lastDelete = now
-        // 按住過的那一輪不算連點，放開後再補兩下也不會全刪
-        deleteTaps = held ? 10 : continuing ? deleteTaps + 1 : 1
         onDelete?(continuing)
     }
 
-    private func deleteReleased() {
-        guard deleteTaps == 2 else { return }
-        eraseTimer?.invalidate()
-        eraseTimer = Timer.scheduledTimer(withTimeInterval: Self.eraseDelay, repeats: false) { [weak self] _ in
-            self?.deleteTaps = 0
-            self?.onEraseAll?()
-        }
-    }
+    private func deleteHeld() { onHoldDelete?(now - lastDelete >= 1) }
 
     /// 按了別的鍵，剛才的連點就不算了。
     private func press(_ action: (KeyboardPanelView) -> Void) {
-        eraseTimer?.invalidate()
-        deleteTaps = 10
         lastDelete = 0
         action(self)
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        if window == nil { eraseTimer?.invalidate() }
     }
 
     // MARK: - 位置
@@ -287,8 +264,6 @@ final class KeyboardPanelView: UIView {
         UIAccessibility.post(notification: .announcement, argument: text)
     }
 
-    func debug(_ text: String) { undoKey.accessibilityValue = text } // TEMP
-
     var canUndo = false {
         didSet { if canUndo != oldValue { undoKey.isEnabled = canUndo; undoKey.isHot = canUndo } }
     }
@@ -318,7 +293,6 @@ final class KeyButton: UIControl {
     var onPress: (() -> Void)?
     /// 按住之後每 0.07 秒一次；沒設定就不連發
     var onHold: (() -> Void)?
-    var onRelease: (() -> Void)?
 
     private let picture = UIImageView()
     private let text = UILabel()
@@ -404,7 +378,6 @@ final class KeyButton: UIControl {
 
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
         stopHolding()
-        onRelease?()
     }
 
     override func cancelTracking(with event: UIEvent?) { stopHolding() }
