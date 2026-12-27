@@ -27,6 +27,7 @@ final class FieldEditor {
     private var dried = false              // 看得到的字剛好被刪光，前面可能還有
     private var top = false                // 看過了，前面沒有字，或這個 App 不給
     private var holding = false            // 這一輪已經開始連刪
+    private var guesses = false            // 系統用手上的字推測刪完的樣子，刪光後要動游標才會給前面的字
     private var gone: [Character] = []     // 剛刪掉、App 可能還沒處理完的字，照原本的順序
     private var found: String?             // 往前看到的字，給下一次刪除當前文
 
@@ -164,7 +165,9 @@ final class FieldEditor {
             field().deleteBackward()
             return
         }
+        let shown = behind
         field().deleteBackward()
+        noticeGuess(from: shown, to: step.base)
         if joins { steps.removeLast() }
         push(step, from: [old])
         deleting = true
@@ -193,10 +196,12 @@ final class FieldEditor {
         guard Self.sameTail(got, step.base) else { return }
 
         let old = step.base
-        let count = min(fast ? Self.piece(old) : 1, old.count - (top ? 0 : Self.sign(old)))
+        let count = min(fast ? Self.piece(old) : 1, old.count - (top ? 0 : sign(old)))
         if count > 0 {
+            let shown = behind
             for _ in 0..<count { field().deleteBackward() }
-            gone = Array((Array(old.suffix(count)) + gone).prefix(400))
+            noticeGuess(from: shown, to: String(old.dropLast(count)))
+            gone = Array((Array(old.suffix(count)) + gone).prefix(300))
             step.removed = old.suffix(count) + step.removed
             step.base.removeLast(count)
             steps.removeLast()
@@ -207,7 +212,7 @@ final class FieldEditor {
             steps[steps.count - 1] = step
         }
         dried = false
-        if !top, step.base.count <= Self.sign(step.base) {
+        if !top, step.base.count <= sign(step.base) {
             isPeeking = true
             Task { await peek() }
         }
@@ -223,8 +228,15 @@ final class FieldEditor {
         return count
     }
 
-    /// 開頭到第一個看得到的字先留著當記號：往前看的時候，靠它確認 App 真的刪完了。
-    private static func sign(_ text: String) -> Int {
+    /// 刪除一送出，讀到的就已經是刪完的樣子：是系統推測的，不是 App 給的。
+    private func noticeGuess(from old: String, to base: String) {
+        let got = behind
+        guesses = got != old && (got.isEmpty ? base.isEmpty : Self.sameTail(clean(got), base))
+    }
+
+    /// 不推測的話，開頭到第一個看得到的字先留著當記號：往前看的時候，靠它確認 App 真的刪完了。
+    private func sign(_ text: String) -> Int {
+        guard !guesses else { return 0 }
         guard let index = text.firstIndex(where: { $0 != "\n" }) else { return text.count }
         return text.distance(from: text.startIndex, to: index) + 1
     }
@@ -279,12 +291,12 @@ final class FieldEditor {
     private static let blankLines = 6      // 有些 App 只給這一行：碰到空行，最多往前找幾行
 
     /// 回傳游標前面的文字，nil 是前面沒有了，或不確定。
-    /// 刪字不會改到游標後面，所以「記號跑到游標後面」就代表前面送出的刪除都處理完了。
-    /// 但系統會先用手上的字推測；推測不出更前面的字，所以要看到新的字才算數。
+    /// 系統會先用手上的字推測，而且游標走出手上的字，它才會去拿新的；所以推測的那種先刪光再動一格，看到新的字就是真的。
+    /// 不推測的 App 靠記號：刪字不會改到游標後面，「記號跑到游標後面」就代表前面送出的刪除都處理完了。
     private func readEarlier(while going: @escaping @MainActor () -> Bool) async -> String? {
         let sign = deleting ? steps.last?.base ?? "" : ""
         let beside = ahead
-        let limit = 0.4 + 0.004 * Double(min(gone.count, 100))
+        let limit = 0.4 + (sign.isEmpty ? 0.015 * Double(gone.count) : 0.004 * Double(min(gone.count, 100)))
         // 看到的比知道的多，卻分不出是不是刪到一半：先等它停下來
         if !gone.isEmpty, sign.isEmpty || behind.count > sign.count { await still() }
         guard going() else { return nil }
@@ -292,19 +304,46 @@ final class FieldEditor {
         var lines = 0
 
         guard let first = sign.first else {
-            while lines < Self.blankLines, look == old, going() {
+            let news = { @MainActor in
+                let got = self.look
+                if got.after == beside, !got.after.isEmpty || got.before.isEmpty { return false }
+                return self.guesses && old.before.isEmpty || !self.isHalfway(got.before)
+            }
+            var isNew = false
+            while !isNew, going(), lines < (guesses ? 1 : Self.blankLines), guesses || look == old {
                 lines += 1
                 move(-1)
-                await wait(lines == 1 ? limit : 0.15) { self.look != old }
+                isNew = await wait(lines == 1 ? limit : 0.15, news)
+                // 看起來像刪到一半：等它停下來再看一次
+                if isNew, isHalfway(behind) {
+                    await still(for: 0.08)
+                    isNew = news()
+                }
             }
-            guard going(), look != old else { return nil }
-            await wait(0.05) { !self.behind.isEmpty }
-            let there = look
             guard going() else { return nil }
-            move(lines)
-            let isBack = await wait(0.4) { self.ahead == beside }
-            if !there.before.isEmpty, there.after.isEmpty { return clean(there.before) + String(repeating: "\n", count: lines) }
-            return isBack && there.after != beside && !behind.isEmpty ? clean(behind) : nil
+            let there = look
+            if isNew || there != old { move(lines) }
+            if isNew {
+                let passed = there.after.first
+                if let passed, passed == "\u{FFFD}" || passed.unicodeScalars.count > 1 || there.before.last == "\u{FFFD}" {
+                    // 剛好停在表情符號中間：回來之後再讀
+                    await wait(0.4) { !self.behind.isEmpty && self.behind.last != "\u{FFFD}" && self.behind != there.before }
+                    return behind.last == "\u{FFFD}" || behind.isEmpty ? nil : clean(behind)
+                }
+                let base = clean(there.before) + (passed.map { String($0) } ?? String(repeating: "\n", count: lines))
+                await wait(0.25) { !self.guesses || self.behind.count >= base.count && self.behind.hasSuffix(base) }
+                return base
+            }
+            // 刪到最前面了。游標後面明明有字卻讀不到的話，動一下讓系統更新，復原時才核對得起來
+            if guesses, there == old, ahead.isEmpty, deleting, steps.last?.after.isEmpty == false {
+                move(1)
+                await wait(limit) { !self.behind.isEmpty }
+                guard going() else { return nil }
+                if behind == "\n" { return "\n" }   // 開頭是空行，剛才其實往前動了一格
+                move(-1)
+                await wait(0.4) { !self.ahead.isEmpty }
+            }
+            return nil
         }
 
         let isBreak = first == "\n"
@@ -316,9 +355,8 @@ final class FieldEditor {
             return self.ahead.isEmpty && !Self.sameTail(got, sign) && !self.isHalfway(got)
         }
         move(-sign.utf16.count)
-        let guesses = look != old
         var more: String?
-        if isBreak || guesses {
+        if isBreak {
             if await wait(limit, news) { more = behind }
         } else if await wait(limit, passed) {
             if await wait(0.05, news) { more = behind }
@@ -356,10 +394,10 @@ final class FieldEditor {
         return true
     }
 
-    private func still() async {
+    private func still(for quiet: TimeInterval = 0.25) async {
         let start = now
         var last = look, since = start
-        while now - since < 0.25, now - start < 6 {
+        while now - since < quiet, now - start < 6 {
             try? await Task.sleep(for: .milliseconds(12))
             if look != last {
                 last = look

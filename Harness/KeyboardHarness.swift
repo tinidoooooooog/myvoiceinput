@@ -422,9 +422,10 @@ final class HarnessController: UIViewController {
 
         for times in [2, 3, 5] {
             await tapDelete(times, gap: 0.04)
-            let atOnce = field.text
+            await wait(0.05)   // 輸入框自己更新要一點時間
+            let soon = field.text
             await wait(1)
-            check("快點 \(times) 下，馬上剛好刪 \(times) 個字", atOnce == String(text.dropLast(times)) && field.text == atOnce)
+            check("快點 \(times) 下，馬上剛好刪 \(times) 個字", soon == String(text.dropLast(times)) && field.text == soon)
             press("復原")
             await wait(0.4)
             check("快點 \(times) 下，一次復原", field.text == text && panel?.canUndo == false)
@@ -475,6 +476,16 @@ final class HarnessController: UIViewController {
             await wait(0.6)
             check("按住刪完前面 \(head.count) 字（\(String(format: "%.1f", took)) 秒），後面不動，復原後一字不差、游標回到原位",
                   only && field.text == long && field.selectedRange.location == cursor)
+        }
+        for (name, article, cursor) in [("開頭是空行", "\n第一行有字。\n第二行也有", 13), ("游標在句子中間", "第一句話。第二句，還有。\n\n第三句話說到一半。後面", 18)] {
+            await fill(article, cursor: cursor)
+            let tail = (article as NSString).substring(from: cursor)
+            await holdDelete(atMost: 8) { self.field.text == tail }
+            await wait(1.5)
+            let left = field.text ?? ""
+            press("復原")
+            await wait(0.6)
+            check("\(name)，按住刪完再復原（剩 \(left.debugDescription)）", left == tail && field.text == article && field.selectedRange.location == cursor)
         }
         await fill(long, cursor: 0)
         await holdDelete(atMost: 1.5)

@@ -303,7 +303,7 @@ final class RealKeyboardUITests: XCTestCase {
 
         // 前面 500 個字全部刪完；後面不動
         key("刪除").press(forDuration: 25)
-        pause(2)
+        pause(3)
         check("按住刪完游標前面，後面不動", place.contains("游標 0／667 字"))
         key("復原").tap()
         pause(2)
