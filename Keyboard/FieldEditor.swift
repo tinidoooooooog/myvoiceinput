@@ -244,6 +244,7 @@ final class FieldEditor {
 
     // MARK: - 復原
 
+    static var debug = ""   // TEMP
     /// 換輸入框、收鍵盤，或文字已經不是自己改完的樣子。
     func clear() {
         round += 1
@@ -264,7 +265,10 @@ final class FieldEditor {
         if learn() { return }
         let since = mismatchSince ?? now
         mismatchSince = since
-        if now - since > 0.6 { clear() }
+        if now - since > 0.6 {
+            Self.debug += "[check 預期=\(expected.suffix(12).debugDescription) 後=\((steps.last?.after ?? "").prefix(12).debugDescription) seen=\(steps.last?.seen?.suffix(12).debugDescription ?? "nil") 實際=\(look) 編號同=\(documentID() == document) 過\(now - editedAt)]"
+            clear()
+        }
     }
 
     /// 剛改完，系統只給一小段（常常只有這一句）：記下來，之後拿這個核對。
@@ -279,6 +283,7 @@ final class FieldEditor {
     /// 輸入框被別人改過。空的輸入框看不出是不是換了對話，只要不是自己改的就不再復原。
     func hostChanged() {
         guard !isErasing, !isWatching, now - editedAt > grace, behind.isEmpty, ahead.isEmpty, canUndo || canPutBack else { return }
+        Self.debug += "[host 過\(now - editedAt) grace \(grace)]"
         clear()
     }
 
@@ -377,7 +382,8 @@ final class FieldEditor {
             guard wanted() else { return self.onChange() }
             if !(shown + first).isEmpty { self.steps.removeLast() }
             if found || !(shown + first).isEmpty {
-                self.push(Step(base: self.behind, removed: rest.head + shown + first, tail: rest.tail, after: self.ahead), from: [])
+                Self.debug += "[push \(self.look) complete \(rest.complete)]"
+                self.push(Step(base: rest.complete ? "" : self.behind, removed: rest.head + shown + first, tail: rest.tail, after: self.ahead), from: [])
                 self.grace = 0.7 + min(10, 0.02 * Double(rest.head.count + rest.tail.count))
             }
             self.onChange()
@@ -480,6 +486,7 @@ final class FieldEditor {
                 _ = await settled(0.5) { $0.before.last == mark }
                 for _ in 0..<sign { field().deleteBackward() }
                 kept = 0
+                _ = await settled(0.6, steady: 4) { $0 == Look(before: "", after: "") }
             } else if let left = await readBack(known: "", while: wanted), text.hasPrefix(left.text) {
                 // 有的字要刪兩下才會消失：剩下的不算刪掉
                 kept = left.text.count

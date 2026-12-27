@@ -87,6 +87,7 @@ class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.panel.canUndo = self.editor.canUndo
             self.panel.canPutBack = self.editor.canPutBack
+            self.panel.debug(FieldEditor.debug) // TEMP
         }
         editor.onSaid = { [weak self] in self?.panel.announce($0) }
         editor.onProblem = { [weak self] in self?.finishProblem($0) }

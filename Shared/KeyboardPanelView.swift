@@ -287,6 +287,8 @@ final class KeyboardPanelView: UIView {
         UIAccessibility.post(notification: .announcement, argument: text)
     }
 
+    func debug(_ text: String) { undoKey.accessibilityValue = text } // TEMP
+
     var canUndo = false {
         didSet { if canUndo != oldValue { undoKey.isEnabled = canUndo; undoKey.isHot = canUndo } }
     }

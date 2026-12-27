@@ -311,6 +311,7 @@ final class RealKeyboardUITests: XCTestCase {
         pause(2)
         key("復原").tap()
         pause(2)
+        print("KEYBOARD 除錯 \(key("復原").value ?? "")") // TEMP
         check("長文章復原，一字不差", place.contains("和原本一樣"))
         check("長文章復原，游標回到原處", place.contains("游標 500／"))
 
