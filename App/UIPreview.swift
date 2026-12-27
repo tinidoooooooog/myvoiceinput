@@ -89,7 +89,7 @@ struct UIPreview: View {
         let first = name == "app-first"
         Settings.asrKey = first ? "" : "preview"
         Shared.defaults.set(!first, forKey: Shared.Key.keyboardReady)
-        SharedStore.vocabulary = ["免拍字", "信義區", "Typeless", "百煉"]
+        SharedStore.vocabulary = ["免拍字", "信義區", "投影機", "百煉"]
         SharedStore.clearHistory()
         if name == "app-notice" { SharedStore.saveNotice("已自動結束，內容在歷史紀錄") }
         if name.hasPrefix("app-lifecycle") {

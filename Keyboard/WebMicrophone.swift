@@ -3,7 +3,7 @@ import WebKit
 
 /// 鍵盤擴充不能直接開麥克風，但鍵盤裡的網頁可以：WebKit 在它自己的行程收音，再把聲音交回來。
 /// 這不是 Apple 正式開放的做法，系統更新後可能失效，所以開不了一定要能退回待命。
-/// 概念參考 https://github.com/stephancill/ios-keyboard-dictation（MIT），沒有搬用程式碼。
+/// 做法參考 https://github.com/stephancill/ios-keyboard-dictation（MIT），授權全文在 THIRD_PARTY_NOTICES.md。
 ///
 /// 頁面是寫在這裡的固定內容，不連任何網站，也拿不到 API Key。
 /// 只有 open 到 close 之間會開麥克風；鍵盤 3 秒沒有回應，頁面也會自己關掉。

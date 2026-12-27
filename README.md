@@ -1,4 +1,4 @@
-# 語音輸入（自用 Typeless 替代品）
+# 免拍字
 
 iPhone 語音輸入鍵盤：點一下說話 → 雲端即時辨識 → LLM 整理（去贅字、改口修正、繁體台灣用語）→ 直接插入游標處。先插入逐字稿、整理版回來再覆蓋，附 undo 退回逐字稿。
 
@@ -33,7 +33,7 @@ iPhone 語音輸入鍵盤：點一下說話 → 雲端即時辨識 → LLM 整�
 
 ### 鍵盤直接錄音
 
-- iOS 沒有讓鍵盤直接使用麥克風的正式做法。這裡用的是 `WKWebView` 加 `getUserMedia`，Raycast 在 2026-11 先採用，概念參考 [stephancill/ios-keyboard-dictation](https://github.com/stephancill/ios-keyboard-dictation)（MIT）。**系統更新後可能失效**，封閉模式（Lockdown Mode）下也不能用。
+- iOS 沒有讓鍵盤直接使用麥克風的正式做法。這裡用的是 `WKWebView` 加 `getUserMedia`，Raycast 在 2026-11 先採用。做法參考 [stephancill/ios-keyboard-dictation](https://github.com/stephancill/ios-keyboard-dictation)（MIT），授權全文在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。**系統更新後可能失效**，封閉模式（Lockdown Mode）下也不能用。
 - 需要「允許完整取用」，而且主 App 要先取得過麥克風權限。不需要新的 App ID 能力或描述檔。
 - 網頁是寫在 `Keyboard/WebMicrophone.swift` 裡的固定內容，不連任何網站，也拿不到 API Key。Key 由鍵盤行程從共用的 Keychain 讀取，只放在連線的標頭裡。
 - 只有錄音時才開麥克風。結束或離開就關；1 秒後還沒關掉就把整頁拿掉；鍵盤 3 秒沒有回應，頁面也會自己關。
@@ -82,7 +82,7 @@ iPhone 語音輸入鍵盤：點一下說話 → 雲端即時辨識 → LLM 整�
 ## 費用估計
 
 - ASR：百煉 3.1 系列按 token 計費（音訊約每秒 12 個），輸入框前文估計也會算進輸入；整理 LLM：qwen3.8-flash 每百萬 token 輸入約 US$0.15 / 輸出 US$0.47（國際區，2026-12 查證，實際以官網為準）。
-- 一般用量（每天講 100 句、每句 10 秒）合計約 **每天台幣 1 元上下**。比 Typeless 月費 US$12 便宜一個數量級。
+- 一般用量（每天講 100 句、每句 10 秒）合計約 **每天台幣 1 元上下**。
 
 ## 已知限制
 
