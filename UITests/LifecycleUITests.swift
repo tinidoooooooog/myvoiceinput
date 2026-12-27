@@ -301,7 +301,7 @@ final class RealKeyboardUITests: XCTestCase {
         pause(2)
         check("長文章復原，一字不差", place.contains("和原本一樣"))
         check("長文章復原，游標回到原處", place.contains("游標 500／"))
-        key("刪除").press(forDuration: 2)
+        key("刪除").press(forDuration: 5)
         pause(1)
         check("按住連續刪", !place.contains("和原本一樣"))
         key("復原").tap()

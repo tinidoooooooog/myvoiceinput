@@ -25,6 +25,10 @@ final class FieldEditor {
     private(set) var isErasing = false
     /// 看得到的已經刪掉，還在看前面有沒有更多
     private(set) var isWatching = false
+    /// 正在動游標看前面還有沒有字，這時的按鍵先排隊
+    private(set) var isPeeking = false
+    private var queue: [() -> Void] = []
+    private var dried = false              // 看得到的字剛好被刪光，前面可能還有
     private var edits = 0                  // 每次改動加一；全刪等到一半，使用者做了別的事就停
 
     var canUndo: Bool { !steps.isEmpty && !isErasing }
@@ -101,6 +105,7 @@ final class FieldEditor {
 
     func type(_ key: String) {
         guard !isErasing else { return }
+        if isPeeking { return queue.append { [weak self] in self?.type(key) } }
         begin()
         let old = before()
         var step = Step(base: old, inserted: key, removed: field().selectedText ?? "", after: ahead)
@@ -117,6 +122,12 @@ final class FieldEditor {
     /// continuing：和上一下是同一輪（連點或按住），復原時一次退回。
     func delete(continuing: Bool) {
         guard !isErasing else { return }
+        if isPeeking || dried && behind.isEmpty {
+            queue.append { [weak self] in self?.delete(continuing: continuing) }
+            if !isPeeking { Task { await peek() } }
+            isPeeking = true
+            return
+        }
         var joins = continuing && deleting && !steps.isEmpty
         let wasPastEdge = pastEdge
         if !joins { begin() }
@@ -153,6 +164,32 @@ final class FieldEditor {
         if joins { steps.removeLast() }
         push(step, from: [old])
         deleting = true
+        dried = step.base.isEmpty
+    }
+
+    /// 刪到一段的開頭時，系統手上沒有字，而且不會自己更新；游標往前動一格再回來，它才會給前一段。
+    /// 回傳前面還有沒有字。
+    @discardableResult
+    private func peek() async -> Bool {
+        isPeeking = true
+        dried = false
+        let old = look
+        field().adjustTextPosition(byCharacterOffset: -1)
+        let more = await settled(0.4) { $0 != old }   // 已經在最前面的話，游標不會動
+        if more {
+            field().adjustTextPosition(byCharacterOffset: 1)
+            _ = await settled(0.4, steady: 2) { $0.after == old.after && !$0.before.isEmpty }
+        }
+        isPeeking = false
+        let waiting = queue
+        queue = []
+        waiting.forEach { $0() }
+        return more
+    }
+
+    /// 游標正在動的話，等它回來再做。
+    func whenFree(_ action: @escaping () -> Void) {
+        if isPeeking { queue.append(action) } else { action() }
     }
 
     /// 講進去的一句。
@@ -203,6 +240,8 @@ final class FieldEditor {
     /// 換輸入框、收鍵盤，或文字已經不是自己改完的樣子。
     func clear() {
         round += 1
+        queue = []
+        dried = false
         steps = []
         offer = nil
         waitingUndos = 0
@@ -213,7 +252,7 @@ final class FieldEditor {
 
     /// 沒在聽寫時定期看一下，對不上就把復原鍵變灰。
     func check() {
-        guard !isErasing, waitingUndos == 0, now - editedAt > 0.3, let expected = steps.last?.expected ?? offer?.base else { return }
+        guard !isErasing, !isPeeking, waitingUndos == 0, now - editedAt > 0.3, let expected = steps.last?.expected ?? offer?.base else { return }
         if matches(expected, after: steps.last?.after ?? offer?.after ?? "", seen: steps.last?.seen) { return mismatchSince = nil }
         if learn() { return }
         let since = mismatchSince ?? now
@@ -238,6 +277,7 @@ final class FieldEditor {
 
     func undo() {
         guard canUndo else { return }
+        if isPeeking { return queue.append { [weak self] in self?.undo() } }
         waitingUndos += 1
         if waitingUndos == 1 { tryUndo(until: now + 0.4) }
     }
@@ -271,7 +311,7 @@ final class FieldEditor {
     }
 
     func putBack() {
-        guard !isErasing, let offer else { return }
+        guard !isErasing, !isPeeking, let offer else { return }
         guard same(offer.base, before()), documentID() == document else {
             clear()
             return onProblem("文字改過了，沒辦法放回")
@@ -288,6 +328,7 @@ final class FieldEditor {
     /// 等到了就把剩下的整篇讀完、對過再刪；讀不到的不刪。
     func eraseAll() {
         guard !isErasing else { return }
+        if isPeeking { return queue.append { [weak self] in self?.eraseAll() } }
         if field().selectedText?.isEmpty == false { delete(continuing: false) }
         let joins = deleting && !steps.isEmpty
         let first = joins ? steps[steps.count - 1].removed : ""
@@ -306,14 +347,18 @@ final class FieldEditor {
         Task { @MainActor in
             // 使用者已經做了別的事，就停在這裡
             let wanted = { @MainActor in self.edits == mine && self.round == round }
-            let deadline = self.now + 2
+            let deadline = self.now + 0.25
             while !nothingYet, wanted(), self.now < deadline, self.look == Look(before: "", after: "") {
                 try? await Task.sleep(for: .milliseconds(12))
             }
             defer { self.isWatching = false }
             guard wanted() else { return }
-            // 有些 App 不給別行的字，但會說輸入框裡還有字
-            guard nothingYet || self.look != Look(before: "", after: "") || self.field().hasText else { return self.onSaid("已全部刪除") }
+            if !nothingYet, self.look == Look(before: "", after: "") {
+                let more = await self.peek()
+                guard wanted() else { return }
+                // 有些 App 不給別行的字，但會說輸入框裡還有字
+                guard more || self.field().hasText else { return self.onSaid("已全部刪除") }
+            }
 
             self.isErasing = true
             self.onChange()

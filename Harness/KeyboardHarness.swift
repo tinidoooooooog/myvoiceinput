@@ -432,6 +432,19 @@ final class HarnessController: UIViewController {
         await wait(0.3)
         check("按住刪的一次復原", field.text == text)
 
+        // 按住一路刪過好幾段
+        let lines = "第一段的開頭。後面\n\n第二段有一些字😀\n第三段，也有一些字\n第四段"
+        await fill(lines)
+        key("刪除")?.onPress?()
+        for _ in 0..<30 { await wait(0.07); key("刪除")?.onHold?() }
+        key("刪除")?.onRelease?()
+        await wait(1)
+        let left = field.text ?? ""
+        press("復原")
+        await wait(0.6)
+        check("按住刪過好幾段（剩 \(left.count) 字），一次復原", left == String(lines.dropLast(31)) && field.text == lines)
+        await fill(text)
+
         await tapDelete(2)
         await wait(0.1)
         press("，")

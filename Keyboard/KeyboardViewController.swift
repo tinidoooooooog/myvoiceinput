@@ -236,6 +236,7 @@ class KeyboardViewController: UIInputViewController {
     private func startRecording() {
         let standby = SharedStore.engineAlive   // 待命開著就照舊由主 App 錄，不會兩邊同時錄
         guard standby || canRecordHere else { showIdle(); return }
+        if editor.isPeeking { return editor.whenFree { [weak self] in if self?.isRecording == false { self?.startRecording() } } }
         // 收尾只有幾百毫秒，這時重錄會讓上一句遺失；全刪到一半也先讓它刪完
         if isWaiting && insertedTranscript.isEmpty || editor.isErasing { return }
         cancelSettle()
