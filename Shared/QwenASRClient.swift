@@ -255,34 +255,3 @@ final class QwenASRClient: NSObject {
         }
     }
 }
-
-private var activeOneShots: [QwenASRClient] = []
-
-extension QwenASRClient {
-    /// 一次性辨識（保留錄音重送用）：整段 PCM 推完 → finish → 收全文。
-    /// 音訊不按即時節奏送也能用（SayIt 實測），所以直接分幀推完。
-    /// 失敗回 nil；真的沒說話是空字串。
-    static func transcribeOnce(pcm: Data, request: ASRRequest, completion: @escaping (String?) -> Void) {
-        let client = QwenASRClient(request)
-        var done = false
-        let finishOnce: (String?) -> Void = { text in
-            DispatchQueue.main.async {
-                guard !done else { return }; done = true
-                activeOneShots.removeAll { $0 === client }
-                completion(text)
-            }
-        }
-        activeOneShots.append(client)
-        client.onFinal = { finishOnce($0) }
-        client.onError = { _ in finishOnce(nil) }
-        client.start()
-        var offset = 0
-        while offset < pcm.count {
-            let end = min(offset + 3200, pcm.count)
-            client.sendAudio(pcm.subdata(in: offset..<end))
-            offset = end
-        }
-        client.finish()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { finishOnce(nil) }
-    }
-}
