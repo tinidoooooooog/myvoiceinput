@@ -822,7 +822,7 @@ final class HarnessController: UIViewController {
                     engine.state.transcript.hasPrefix("退回streaming"))
     }
 
-    // MARK: - 聆聽中手動改字、停頓不加句號：真的鍵盤、輸入框和引擎，伺服器照稿講
+    // MARK: - 聆聽中手動改字、停頓不加標點：真的鍵盤、輸入框和引擎，伺服器照稿講
 
     /// 稿子的寫法見 mock-server.py 的 script()
     private func say(_ script: String, llm: String? = nil, after text: String? = nil, until shown: String) async {
@@ -866,31 +866,42 @@ final class HarnessController: UIViewController {
         await say(once, until: before + "我在想")
         await wait(1)
         let thinking = field.text
-        await see(before + "我在想，要不要去")
+        await see(before + "我在想要不要去")
         let on = field.text
         await stopTalking()
-        check("停頓一次：想的時候沒有句號，接著講就接下去（\(thinking ?? "")→\(on ?? "")）",
-              thinking == before + "我在想" && on == before + "我在想，要不要去" && field.text == on && SharedStore.loadHistory().first?.transcript == "我在想，要不要去")
+        check("停頓一次：想的時候沒有標點，接著講就直接接下去（\(thinking ?? "")→\(on ?? "")）",
+              thinking == before + "我在想" && on == before + "我在想要不要去" && field.text == on && SharedStore.loadHistory().first?.transcript == "我在想要不要去")
 
-        await say("我在想。$@0.5|要不要去日本。$@1|今天很熱。我想吃冰。$@1.5|=然後回家。", until: before + "我在想，要不要去日本，今天很熱。我想吃冰")
+        await say("我在想。$@0.5|要不要去日本，$@1|今天很熱。我想吃冰。$@1.5|=然後回家。", until: before + "我在想要不要去日本今天很熱。我想吃冰")
         await stopTalking()
-        check("停頓多次：接縫是逗號、中間的標點不動、最後沒有句號", field.text == before + "我在想，要不要去日本，今天很熱。我想吃冰，然後回家")
+        check("停頓多次：接縫沒有標點、伺服器加的逗號也拿掉、句子中間的不動", field.text == before + "我在想要不要去日本今天很熱。我想吃冰然後回家")
 
-        await say("我在想。$@0.5|你要去嗎？$@1", until: before + "我在想，你要去嗎？")
+        await say("我在想。$@0.5|你要去嗎？$@1|我要。$@1.5", until: before + "我在想你要去嗎？我要")
         await stopTalking()
-        check("停頓後以問句結尾，問號留著", field.text == before + "我在想，你要去嗎？")
+        check("問句後接著講，問號留著", field.text == before + "我在想你要去嗎？我要")
 
-        await say("我在想。$@0.5|要不要去。$@1", llm: "echo", until: before + "我在想，要不要去")
+        await say("我要買 iPhone。$@0.5|iPad，$@1|給媽媽。$@1.5", until: before + "我要買 iPhone iPad給媽媽")
         await stopTalking()
-        check("交給整理的沒有停頓的句號", field.text == before + "整理：我在想，要不要去")
+        check("停頓兩邊都是英文空一格，中英交界不補", field.text == before + "我要買 iPhone iPad給媽媽")
 
-        await say("我在想。$@0.5|要不要去。$@1", llm: "length", until: before + "我在想，要不要去")
+        await say("我在想。$@0.5|要不要去，$@1", llm: "echo", until: before + "我在想要不要去")
         await stopTalking()
-        check("整理失敗，留下的也沒有停頓的句號", field.text == before + "我在想，要不要去" && engine.state.refinedText.isEmpty)
+        check("交給整理的沒有停頓的標點", field.text == before + "整理：我在想要不要去")
 
-        await say("我在想。$@0.5|=!/我在想。$@0.1|要不要去。$@0.2", until: before + "我在想")
+        await say("我在想。$@0.5|要不要去，$@1", llm: "length", until: before + "我在想要不要去")
         await stopTalking()
-        check("斷線整段重送，也沒有停頓的句號", field.text == before + "我在想，要不要去")
+        check("整理失敗，留下的也沒有停頓的標點", field.text == before + "我在想要不要去" && engine.state.refinedText.isEmpty)
+
+        await say("我在想。$@0.5|=!/我在想，$@0.1|要不要去。$@0.2", until: before + "我在想")
+        await stopTalking()
+        check("斷線整段重送，也沒有停頓的標點", field.text == before + "我在想要不要去")
+
+        await say("我在想@0.5|=我在想。/要不要。$@0.5|去@1.5|=去。", llm: "strip", until: before + "我在想")
+        press("，")
+        await see(before + "我在想，要不要去")
+        let typed = field.text
+        await stopTalking()
+        check("自己按的逗號留著，後面的停頓不補（\(typed ?? "")）", typed == before + "我在想，要不要去" && field.text == typed)
     }
 
     private func listeningEdits() async {
@@ -1556,7 +1567,7 @@ final class HarnessController: UIViewController {
 
         await speak(asr: "pause", llm: "echo")
         await until { $0.phase == .refined }
-        checkEngine("中途停頓，最後一句不會漏", engine.state.refinedText == "整理：第一句，第二句")
+        checkEngine("中途停頓，最後一句不會漏", engine.state.refinedText == "整理：第一句第二句")
 
         usage.clear()
         await speak(asr: "reject", llm: nil, beforeStop: {

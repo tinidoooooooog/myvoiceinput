@@ -1,27 +1,27 @@
 import Foundation
 
-/// 辨識回來的句子怎麼接成一段話。伺服器看到停頓就當一句講完並補「。」，但停下來可能只是在想。
+/// 辨識回來的句子怎麼接成一段話。伺服器看到停頓就當一句講完並補標點，但停下來可能只是在想。
 enum Pauses {
-    /// 因為停頓加上的句號拿掉；接縫沒有標點就補一個逗號。句子中間伺服器自己加的標點不動。
+    /// 因為停頓加在頭尾的句號、逗號、頓號拿掉，直接接下去。「？」「！」和句子中間的標點不動。
     static func joined(_ sentences: [String], partial: String = "") -> String {
-        var text = ""
-        for sentence in sentences + [partial] {
-            let next = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let first = next.first else { continue }
-            text = withoutStop(text)
-            if let last = text.last, !last.isPunctuation, !first.isPunctuation {
-                text += last.isASCII && first.isASCII ? ", " : "，"
-            }
-            text += next
+        (sentences + [partial]).reduce(into: "") { text, sentence in
+            let next = bare(sentence)
+            text += gap(text, next) + next
         }
-        return withoutStop(text)
     }
 
-    private static func withoutStop(_ text: String) -> String {
-        var text = text
-        while let last = text.last, last == "。" || last == "．" { text.removeLast() }
+    /// 兩邊都是英文或數字才空一格，免得黏成一個字。
+    static func gap(_ before: String, _ after: String) -> String {
+        guard let last = before.last, let first = after.first, last.isASCII, first.isASCII else { return "" }
+        return (last.isLetter || last.isNumber || "?!.".contains(last)) && (first.isLetter || first.isNumber) ? " " : ""
+    }
+
+    private static func bare(_ sentence: String) -> String {
+        let marks = CharacterSet(charactersIn: "。．，、,").union(.whitespacesAndNewlines)
+        var text = sentence.trimmingCharacters(in: marks)
         // 英文句點。「p.m.」這種縮寫不算
-        if text.last == ".", let letter = text.dropLast().last, letter.isLetter, text.dropLast(2).last != "." { text.removeLast() }
+        if text.last == ".", let last = text.dropLast().last,
+           last.isNumber || last.isLetter && text.dropLast(2).last != "." { text.removeLast() }
         return text
     }
 }
@@ -88,9 +88,8 @@ struct SpokenText {
     }
 
     private func add(_ raw: String, _ text: String, mark: String = "", to line: inout Line) {
-        func fresh(_ text: String) -> Substring { isEdited ? text.drop { "，。、".contains($0) } : text[...] }
-        line.raw += fresh(raw)
-        line.text += fresh(text)
+        line.raw += Pauses.gap(line.raw, raw) + raw
+        line.text += Pauses.gap(line.text, text) + text
         guard let new = mark.first else { return }
         if Self.marks.contains(new) {
             if let last = line.raw.last, Self.marks.contains(last) { line.raw.removeLast() }
