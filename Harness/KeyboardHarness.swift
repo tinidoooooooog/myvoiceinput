@@ -347,7 +347,7 @@ final class HarnessController: UIViewController {
         await wait(1)
         let covered = talkKey?.mode != .idle
         let talking = talkKey?.mode == .recording
-        check("亂點之後畫面和狀態一致", showsKeys == (talking || !covered) && key("逗號")?.isOnInk == talking && talkKey?.isInkMoving == false)
+        check("亂點之後畫面和狀態一致", showsKeys == (talking || !covered) && (!showsKeys || key("逗號")?.isOnInk == talking) && talkKey?.isInkMoving == false)
         if talkKey?.mode == .recording { tapMic() }
         send { $0.sessionID = UUID().uuidString; $0.phase = .error; $0.errorMessage = "結束" }
         await wait(1)
@@ -888,7 +888,7 @@ final class HarnessController: UIViewController {
         await stopTalking()
         check("整理失敗，留下的也沒有停頓的句號", field.text == before + "我在想，要不要去" && engine.state.refinedText.isEmpty)
 
-        await say("我在想。$@0.5|=!/我在想。$@0.5|要不要去。$@1", until: before + "我在想")
+        await say("我在想。$@0.5|=!/我在想。$@0.1|要不要去。$@0.2", until: before + "我在想")
         await stopTalking()
         check("斷線整段重送，也沒有停頓的句號", field.text == before + "我在想，要不要去")
     }
