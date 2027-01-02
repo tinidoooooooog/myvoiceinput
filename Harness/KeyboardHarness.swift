@@ -1249,7 +1249,7 @@ final class HarnessController: UIViewController {
         tapMic()
         await finished()
         checkEngine("鍵盤直接錄音也讀前文",
-                    engine.state.transcript == "near_meeting_16k|True|" + before && engine.state.refinedText == "有前文")
+                    engine.state.transcript == "near_meeting_16k|True|你好" && engine.state.refinedText == "有前文")   // 句尾的逗號照規則拿掉
 
         usage.clear()
         resetForTalk(asr: "cut3", llm: nil)   // 約 2 秒時斷線
