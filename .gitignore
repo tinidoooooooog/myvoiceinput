@@ -16,3 +16,5 @@ xcuserdata/
 *.mobileprovision
 
 .DS_Store
+captures/
+Harness/Info.plist
