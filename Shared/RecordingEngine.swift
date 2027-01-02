@@ -58,7 +58,13 @@ final class RecordingEngine: NSObject, ObservableObject {
     private var reconnects = 0
     private var lastFailure = ""
     private var retrying = false       // 正在用保留的錄音重送，每次最快 10 倍速，15 秒沒有進展就放棄
-    private var heardSoFar = ""   // 即時文字的原文，還沒轉繁體
+    private var heardSoFar = ""        // 即時文字的原文，還沒轉繁體；手動改過的話，是改過之後新講的這一段
+    private var spoken = SpokenText()  // 聆聽中手動改過、已經定下來的部分
+    private var closing: [Int: (client: QwenASRClient?, sound: Data)] = [:]   // 標點前還在等正式結果的段落
+    private var lastPart = 0
+    private var afterClosing: (() -> Void)?
+    private var cutBytes = 0           // 已經切走的段落有多長，算費用的秒數用
+    private var hasVoice = false       // 這一段有沒有像說話的聲音
     private var asrDone = false        // 正式結果到了，或確定不會來
     private var restartAfterDictation = false
 
@@ -96,6 +102,9 @@ final class RecordingEngine: NSObject, ObservableObject {
         })
         observers.append(DarwinNotify.observe(Shared.Notify.leaveDictation) { [weak self] in
             DispatchQueue.main.async { self?.keyboardLeft() }
+        })
+        observers.append(DarwinNotify.observe(Shared.Notify.editDictation) { [weak self] in
+            DispatchQueue.main.async { self?.takeEdits() }
         })
         // 進背景才算離開 App：換 App、回主畫面、鎖定螢幕。
         // 控制中心和系統提示只會讓 App 暫時不活躍（willResignActive），不看那個
@@ -348,7 +357,9 @@ final class RecordingEngine: NSObject, ObservableObject {
                 }
             }
             DispatchQueue.main.async {
-                if self.isRecording { self.updateLevel(loudness) }
+                guard self.isRecording else { return }
+                if loudness > 0.03 { self.hasVoice = true }
+                self.updateLevel(loudness)
             }
         }
     }
@@ -368,7 +379,7 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     func startSession(context: InputContext? = nil, source: Source = .app) {
         // 上一句的正式結果還沒到就開始下一句：上一句改在背後收完，不丟掉
-        if ending.finishing, !asrDone { finishInBackground() }
+        if ending.finishing, !asrDone || !closing.isEmpty { finishInBackground() }
         self.source = source
         sessionID = UUID().uuidString
         ending = Ending(id: sessionID)
@@ -384,6 +395,12 @@ final class RecordingEngine: NSObject, ObservableObject {
         asrDone = false
         autoCopied = false
         heardSoFar = ""
+        spoken = SpokenText()
+        for part in closing.values { part.client?.cancel() }
+        closing = [:]
+        afterClosing = nil
+        cutBytes = 0
+        hasVoice = false
         refineTask = nil   // 上一句還在整理就讓它跑完，不取消
         var s = DictationState()
         s.phase = .recording
@@ -400,6 +417,103 @@ final class RecordingEngine: NSObject, ObservableObject {
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkStillWanted() }
         RunLoop.main.add(timer, forMode: .common)
         watchdog = timer
+    }
+
+    // MARK: - 聆聽中手動改字
+
+    /// 待命時鍵盤在另一個行程，改了什麼寫在共用的地方。
+    private func takeEdits() {
+        guard role == .app, source == .keyboard, isRecording else { return }
+        SharedStore.edits.forEach(edit)
+    }
+
+    /// 鍵盤改了輸入框裡的字。從這一刻起重新開一條辨識，所以不管之後怎麼更新、斷線或整段重送，
+    /// 都只和改過之後的聲音有關：刪掉的字不會回來，之後講的也不會少。
+    /// - 刪除：以輸入框為準，按下之前講、還沒出現的字不再補上。
+    /// - 標點、換行：按下之前講、還沒出現的字照樣補上，補在標點前面。
+    func edit(_ edit: SpokenEdit) {
+        guard isRecording, edit.number > state.edits else { return }
+        state.edits = edit.number
+        lastWordAt = uptime
+        if let before = edit.before { context?.before = before }
+        let heard = Spelling.written(heardSoFar)
+        if edit.mark.isEmpty {
+            spoken.keep(edit.kept, raw: heardSoFar, text: heard)
+            closing.values.forEach { $0.client?.cancel() }
+            closing = [:]
+            if edit.cuts {
+                asr?.cancel()
+                _ = cut()
+                connect()
+            }
+        } else {
+            lastPart += 1
+            let id = lastPart, client = asr
+            spoken.close(id, raw: heardSoFar, text: heard, mark: edit.mark)
+            let sound = cut()
+            closing[id] = (client, sound)
+            connect()
+            if client == nil {
+                recognizeAgain(id)   // 正在斷線
+            } else {
+                client?.sendAudio(Data(count: 9600))
+                client?.finish()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self, weak client] in
+                    guard let client, self?.closing[id]?.client === client else { return }
+                    self?.recognizeAgain(id)
+                }
+            }
+        }
+        publishPartial()
+    }
+
+    /// 之後的聲音算新的一段。回傳之前還沒定稿的聲音。
+    private func cut() -> Data {
+        let sound = audioQueue.sync { () -> Data in
+            if !pcmBuffer.isEmpty { sink?.sendAudio(pcmBuffer) }
+            pcmBuffer.removeAll()
+            sink = nil
+            let sound = retainedPCM
+            retainedPCM = Data()
+            return sound
+        }
+        cutBytes += sound.count
+        heardSoFar = ""
+        hasVoice = false
+        reconnects = 0
+        if let context, !request.basic {
+            request = ASRRequest(model: request.model, context: context.before + spoken.line(raw: "", text: "").text)
+        }
+        return sound
+    }
+
+    /// 標點前的那一段斷線或等太久：用留著的聲音重送，再不行就留畫面上的字。
+    private func recognizeAgain(_ id: Int) {
+        guard let sound = closing[id]?.sound else { return }
+        closing[id]?.client?.cancel()
+        closing[id]?.client = nil
+        QwenASRClient.transcribeOnce(pcm: sound, request: request) { [weak self] text in
+            guard let self, self.closing[id] != nil else { return }
+            if let text { return self.partDone(id, text) }
+            QwenASRClient.transcribeOnce(pcm: sound, request: .fallback) { [weak self] in self?.partDone(id, $0 ?? "") }
+        }
+    }
+
+    private func partDone(_ id: Int, _ heard: String) {
+        guard closing.removeValue(forKey: id) != nil else { return }
+        let raw = Self.trimmed(heard)
+        spoken.update(id, raw: raw, text: Spelling.written(raw), done: true)
+        if state.phase == .recording || state.phase == .finalizing { publishPartial() }
+        guard closing.isEmpty, let next = afterClosing else { return }
+        afterClosing = nil
+        next()
+    }
+
+    private func publishPartial() {
+        var s = state
+        s.partialText = spoken.line(raw: heardSoFar, text: Spelling.written(heardSoFar)).text
+        s.hasNew = !heardSoFar.isEmpty
+        publish(s)
     }
 
     // MARK: - 自動結束
@@ -441,6 +555,7 @@ final class RecordingEngine: NSObject, ObservableObject {
     /// 通知沒送到時的保險，錄音中每 0.5 秒看一次。
     private func checkStillWanted() {
         saveDraft()
+        takeEdits()
         if role == .keyboard { RecordingLog.update(sessionID) { _ in } }   // 記下最多用了多少記憶體
         let now = uptime
         let gone: Bool
@@ -479,23 +594,34 @@ final class RecordingEngine: NSObject, ObservableObject {
         refineTask?.cancel()
         let ending = ending, sid = sessionID, request = request, context = context
         let partial = heardSoFar
-        let pcm = audioQueue.sync { retainedPCM }
+        let pcm = audioQueue.sync { retainedPCM }, seconds = Double(cutBytes + pcm.count) / 32000
+        let edited = spoken, waiting = closing.sorted { $0.key < $1.key }
         Task { @MainActor in
-            func recognize(_ request: ASRRequest) async -> String? {
-                await withCheckedContinuation { done in
-                    QwenASRClient.transcribeOnce(pcm: pcm, request: request) { done.resume(returning: $0) }
+            func recognize(_ pcm: Data) async -> String? {
+                for request in request == .fallback ? [request] : [request, .fallback] {
+                    let heard = await withCheckedContinuation { done in
+                        QwenASRClient.transcribeOnce(pcm: pcm, request: request) { done.resume(returning: $0) }
+                    }
+                    if let heard { return heard }
                 }
+                return nil
             }
-            var heard = await recognize(request)
-            if heard == nil, request != .fallback { heard = await recognize(.fallback) }
+            var spoken = edited
+            for (id, part) in waiting {
+                let raw = Self.trimmed(await recognize(part.sound) ?? "")
+                spoken.update(id, raw: raw, text: Spelling.written(raw), done: true)
+            }
+            let heard = await recognize(pcm)
             let heardText = Self.trimmed(heard ?? "")
-            let raw = heardText.isEmpty ? partial : heardText, text = Spelling.written(raw)
+            let last = heardText.isEmpty ? partial : heardText
+            let line = spoken.line(raw: last, text: Spelling.written(last)), text = line.text
             guard !text.isEmpty else { return self.close(ending, heard == nil ? .failed : .silent) }
-            UsageStore.shared.addSentence(id: sid, seconds: Double(pcm.count) / 32000, heard: true)
+            UsageStore.shared.addSentence(id: sid, seconds: seconds, heard: true)
             var refined = ""
             if Settings.refineEnabled {
-                refined = (try? await RefineClient.refine(transcript: raw, context: context,
+                refined = (try? await RefineClient.refine(transcript: line.raw, context: context,
                                                           vocabulary: SharedStore.vocabulary) { _ in }) ?? ""
+                if !refined.isEmpty { refined = SpokenText.keepTyped(refined, from: line) }
             }
             SharedStore.appendHistory(id: sid, transcript: text, refined: refined.isEmpty ? text : refined)
             if !refined.isEmpty { SharedStore.addLateRefined(sessionID: sid, text: refined) }
@@ -509,29 +635,36 @@ final class RecordingEngine: NSObject, ObservableObject {
         client.onPartial = { [weak self, weak client] text in
             DispatchQueue.main.async {
                 // 按結束之後還會收到最後幾個字，收尾期間也要繼續收
-                guard let self, self.asr === client,
-                      self.state.phase == .recording || self.state.phase == .finalizing else { return }
-                self.lastPartialAt = Date().timeIntervalSince1970
-                var st = self.state
-                let new = Spelling.written(text)
+                guard let self, self.state.phase == .recording || self.state.phase == .finalizing else { return }
+                let raw = Self.trimmed(text), old = self.state.partialText
+                if let id = self.part(of: client) {
+                    self.spoken.update(id, raw: raw, text: Spelling.written(raw), done: false)
+                } else if self.asr === client {
+                    self.lastPartialAt = Date().timeIntervalSince1970
+                    self.heardSoFar = raw
+                } else {
+                    return
+                }
+                self.publishPartial()
                 // 只是補標點不算新的字
-                if new.filter({ $0.isLetter || $0.isNumber }) != st.partialText.filter({ $0.isLetter || $0.isNumber }) {
+                if self.state.partialText.filter({ $0.isLetter || $0.isNumber }) != old.filter({ $0.isLetter || $0.isNumber }) {
                     self.lastWordAt = self.uptime
                 }
-                self.heardSoFar = Self.trimmed(text)
-                st.partialText = new
-                self.publish(st)
             }
         }
         client.onFinal = { [weak self, weak client] transcript in
             DispatchQueue.main.async {
-                guard let self, self.asr === client else { return }
+                guard let self else { return }
+                if let id = self.part(of: client) { return self.partDone(id, transcript) }
+                guard self.asr === client else { return }
                 self.handleFinal(transcript)
             }
         }
         client.onError = { [weak self, weak client] failure in
             DispatchQueue.main.async {
-                guard let self, self.asr === client, !self.retrying else { return }
+                guard let self else { return }
+                if let id = self.part(of: client) { return self.recognizeAgain(id) }
+                guard self.asr === client, !self.retrying else { return }
                 self.handleFailure(failure)
             }
         }
@@ -546,6 +679,10 @@ final class RecordingEngine: NSObject, ObservableObject {
             sink = client
         }
         client.start()
+    }
+
+    private func part(of client: QwenASRClient?) -> Int? {
+        client.flatMap { client in closing.first { $0.value.client === client }?.key }
     }
 
     private func handleFailure(_ failure: ASRFailure) {
@@ -601,6 +738,7 @@ final class RecordingEngine: NSObject, ObservableObject {
         retrying = true
         let pcm = audioQueue.sync { retainedPCM }
         guard !pcm.isEmpty else {
+            if spoken.isEdited { return handleTranscript("") }
             publishError(lastFailure)
             return
         }
@@ -614,7 +752,7 @@ final class RecordingEngine: NSObject, ObservableObject {
             } else if self.request != .fallback {
                 self.useFallback()
                 self.resend()
-            } else if !self.heardSoFar.isEmpty {
+            } else if !self.heardSoFar.isEmpty || self.spoken.isEdited {
                 self.asrDone = true
                 self.handleTranscript(self.heardSoFar)   // 至少留下已經聽到的
             } else {
@@ -637,6 +775,7 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     func endDictation(copies: Bool = false) {
         guard isRecording else { return }
+        takeEdits()
         isRecording = false
         watchdog?.invalidate()
         let ending = ending
@@ -657,7 +796,13 @@ final class RecordingEngine: NSObject, ObservableObject {
         s.phase = .finalizing
         s.stopAt = Date().timeIntervalSince1970
         publish(s)
-        if let asr {
+        if spoken.isEdited, heardSoFar.isEmpty, !hasVoice {
+            // 改完字就按結束，之後沒再講話：不必等伺服器
+            asr?.cancel()
+            asr = nil
+            asrDone = true
+            handleTranscript("")
+        } else if let asr {
             // 靜音尾巴 300ms 幫伺服器判定句子結束，final 回得更快
             asr.sendAudio(Data(count: 9600))
             asr.finish()
@@ -691,7 +836,7 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     /// 費用統計的句數和錄音長度。同一句寫兩次只算一次，聽到內容才算一句。
     private func countSentence(heard: Bool) {
-        let seconds = Double(audioQueue.sync { retainedPCM.count }) / 32000
+        let seconds = Double(cutBytes + audioQueue.sync { retainedPCM.count }) / 32000
         UsageStore.shared.addSentence(id: sessionID, seconds: seconds, heard: heard)
     }
 
@@ -701,13 +846,14 @@ final class RecordingEngine: NSObject, ObservableObject {
     /// 先轉過的話，選錯的字它就看不出原本是什麼了。
     private func handleFinal(_ heard: String) {
         asrDone = true
-        let raw = Self.trimmed(heard), text = Spelling.written(raw)
-        if state.phase == .refining, !text.isEmpty, text != state.transcript {
+        let raw = Self.trimmed(heard)
+        let line = spoken.line(raw: raw, text: Spelling.written(raw))
+        if state.phase == .refining, !raw.isEmpty, line.text != state.transcript {
             // 剛才先用即時文字去整理，正式結果比較完整，改用它重新整理
             var s = state
-            s.transcript = text
+            s.transcript = line.text
             publish(s)
-            refine(raw)
+            refine(line)
         } else {
             handleTranscript(raw.isEmpty ? heardSoFar : raw)
         }
@@ -715,10 +861,16 @@ final class RecordingEngine: NSObject, ObservableObject {
 
     private func handleTranscript(_ heard: String) {
         guard state.phase == .finalizing || state.phase == .recording else { return }
-        let raw = Self.trimmed(heard), text = Spelling.written(raw)
+        // 標點前還有一段沒等到正式結果；每一段都有時限，不會一直等
+        guard closing.isEmpty else {
+            afterClosing = { [weak self] in self?.handleTranscript(heard) }
+            return
+        }
+        let raw = Self.trimmed(heard)
+        let line = spoken.line(raw: raw, text: Spelling.written(raw)), text = line.text
         guard !text.isEmpty else {
             asr = nil
-            publishError("沒聽到內容，再說一次", .silent)
+            publishError(Self.silentMessage, .silent)
             return
         }
         var s = state
@@ -733,12 +885,22 @@ final class RecordingEngine: NSObject, ObservableObject {
             finishSession(transcript: text, refined: text)
             return
         }
+        guard text.contains(where: { $0.isLetter || $0.isNumber }) else {
+            // 只剩手動加的標點或換行，沒有東西要整理
+            s.refinedText = text
+            s.phase = .refined
+            publish(s)
+            finishSession(transcript: text, refined: text)
+            return
+        }
         s.phase = .refining
         publish(s)
-        refine(raw)
+        refine(line)
     }
 
-    private func refine(_ raw: String) {
+    static let silentMessage = "沒聽到內容，再說一次"
+
+    private func refine(_ line: SpokenText.Line) {
         let sid = sessionID
         let transcript = state.transcript   // 整理失敗時留的是這份繁體
         let context = self.context
@@ -750,11 +912,11 @@ final class RecordingEngine: NSObject, ObservableObject {
             var failure = ""
             do {
                 refined = try await RefineClient.refine(
-                    transcript: raw,
+                    transcript: line.raw,
                     context: context,
                     vocabulary: SharedStore.vocabulary
                 ) { _ in }
-                if refined.isEmpty { failure = "整理結果是空的" }
+                if refined.isEmpty { failure = "整理結果是空的" } else { refined = SpokenText.keepTyped(refined, from: line) }
             } catch {
                 failure = error.localizedDescription
                 if self.role == .keyboard, !Task.isCancelled { RecordingLog.failed(sid, .connection, "refine") }

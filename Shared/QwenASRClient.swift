@@ -228,12 +228,11 @@ final class QwenASRClient: NSObject {
             } else if let sText = output["text"] as? String {
                 currentPartial = sText
             }
-            let accumulated = finalSentences.joined() + currentPartial
+            let accumulated = Pauses.joined(finalSentences, partial: currentPartial)
             if !accumulated.isEmpty { onPartial?(accumulated) }
 
         case "task-finished":
-            var full = finalSentences.joined()
-            if !currentPartial.isEmpty { full += currentPartial }
+            let full = Pauses.joined(finalSentences, partial: currentPartial)
             completed = true
             saveUsage(finished: true)
             onFinal?(full)

@@ -29,6 +29,14 @@ class KeyboardViewController: UIInputViewController {
     private var isWaiting = false        // 已停止錄音，等逐字稿或整理版
     private var touchedSinceInsert = false
 
+    // 聆聽中手動改字：改好輸入框，再告訴錄音的那一邊；它照做之前送來的文字都是舊的，不理
+    private var edits: [SpokenEdit] = []
+    private var editCount = 0
+    private var showsNew = false         // 畫面上有上次改過之後新講的字
+    private var changedBefore = false    // 連講話前就有的字也動到了
+    private var deletedAt: TimeInterval = 0
+    private var returnedAt: TimeInterval?    // 剛按了換行，還沒確定這個輸入框收不收
+
     /// 開始說話的那個輸入框。離開它就停，結果也只能寫回它。
     private var document: UUID?
     private var anchor = ""              // 開始說話時游標前的文字
@@ -75,16 +83,17 @@ class KeyboardViewController: UIInputViewController {
         panel.onUndo = { [weak self] in self?.editor.undo() }
         panel.onPutBack = { [weak self] in self?.editor.putBack() }
         panel.onType = { [weak self] in self?.typeKey($0) }
-        panel.onDelete = { [weak self] in
-            self?.touchedSinceInsert = true
-            self?.editor.delete(continuing: $0)
+        panel.onDelete = { [weak self] joins in
+            self?.deletedAt = ProcessInfo.processInfo.systemUptime
+            self?.change(joins: joins) { $0.delete(continuing: joins) }
         }
-        panel.onHoldDelete = { [weak self] in
-            self?.touchedSinceInsert = true
-            self?.editor.hold(fast: $0)
+        panel.onHoldDelete = { [weak self] fast in
+            self?.deletedAt = ProcessInfo.processInfo.systemUptime
+            self?.change(joins: true) { $0.hold(fast: fast) }
         }
         editor.onChange = { [weak self] in
             guard let self else { return }
+            if self.isRecording { self.sentenceChanged() }
             self.panel.canUndo = self.editor.canUndo
             self.panel.canPutBack = self.editor.canPutBack
         }
@@ -216,6 +225,7 @@ class KeyboardViewController: UIInputViewController {
     }
 
     private func updateReturnTitle() {
+        panel.returnSends = textDocumentProxy.returnKeyType ?? .default != .default
         switch textDocumentProxy.returnKeyType ?? .default {
         case .send: panel.returnTitle = "傳送"
         case .search, .google, .yahoo: panel.returnTitle = "搜尋"
@@ -253,6 +263,7 @@ class KeyboardViewController: UIInputViewController {
         document = documentID
         anchor = textDocumentProxy.documentContextBeforeInput ?? ""
         replacedText = textDocumentProxy.selectedText ?? ""
+        editor.beginSentence()
         SharedStore.keyboardBeat = uptime
         startedAt = Date().timeIntervalSince1970
         lastHeardAt = startedAt
@@ -289,6 +300,9 @@ class KeyboardViewController: UIInputViewController {
             showIdle()
             return
         }
+        // 開麥克風的空檔可能改過字，從現在的樣子開始算
+        replacedText = textDocumentProxy.selectedText ?? ""
+        editor.beginSentence()
         recorder.closeMicrophone = { [weak self] in self?.releaseMicrophone() }
         recorder.startSession(context: fieldContext?.clipped, source: .keyboard)
         activeSessionID = recorder.sessionID
@@ -351,6 +365,13 @@ class KeyboardViewController: UIInputViewController {
         replacedText = ""
         seesText = false
         mismatchSince = nil
+        edits = []
+        editCount = 0
+        if !SharedStore.edits.isEmpty { SharedStore.edits = [] }
+        showsNew = false
+        changedBefore = false
+        returnedAt = nil
+        editor.endSentence()
     }
 
     // MARK: - 收尾畫面
@@ -377,6 +398,7 @@ class KeyboardViewController: UIInputViewController {
         if isRecording || isWaiting { recordSentence() }
         isRecording = false
         isWaiting = false
+        if !SharedStore.edits.isEmpty { SharedStore.edits = [] }
         panel.render(screen)
         cancelSettle()
         settleTimer = Timer.scheduledTimer(withTimeInterval: hold, repeats: false) { [weak self] _ in
@@ -403,16 +425,76 @@ class KeyboardViewController: UIInputViewController {
     // MARK: - 文字
 
     private func typeKey(_ text: String) {
-        touchedSinceInsert = true
-        editor.type(text)
+        if isRecording, text == "\n" {
+            guard textDocumentProxy.returnKeyType ?? .default == .default else { return }
+            returnedAt = uptime
+        }
+        change { $0.type(text) }
         // 送出、搜尋這類動作之後，輸入框已經是另一回事了
         if text == "\n", textDocumentProxy.returnKeyType ?? .default != .default { editor.clear() }
+    }
+
+    // MARK: 聆聽中手動改字
+
+    /// 所有按鍵的改動都從這裡走。聆聽中先讓 editor 知道這一句現在的樣子，改完由 sentenceChanged 接手。
+    private func change(joins: Bool = false, _ action: (FieldEditor) -> Void) {
+        touchedSinceInsert = true
+        if openingSince != nil {
+            startedAt = Date().timeIntervalSince1970   // 還沒開始講，改的是原本的字：等一下重新讀一次
+        } else if isRecording, !editor.isPeeking, !(joins && editor.isDeleting) {
+            let fresh = insertedPartial.isEmpty && editCount == 0
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            if fresh, anchor.isEmpty { anchor = before }
+            editor.continueSentence(base: anchor, inserted: insertedPartial, replaced: fresh ? "" : replacedText,
+                                    blind: !seesText && before.isEmpty)
+        }
+        action(editor)
+    }
+
+    /// 輸入框已經改好。刪掉的、留下的都以它為準，告訴錄音的那一邊。
+    private func sentenceChanged() {
+        guard openingSince == nil, let sentence = editor.sentence,
+              sentence.inserted != insertedPartial || sentence.base != anchor else { return }
+        if sentence.base != anchor { changedBefore = true }
+        insertedPartial = sentence.inserted
+        anchor = sentence.base
+        replacedText = sentence.removed
+        mismatchSince = nil
+        let before = changedBefore && fieldContext != nil ? String(anchor.suffix(500)) : nil
+        tell(SpokenEdit(number: editCount + 1, mark: editor.typed ?? "", kept: insertedPartial, cuts: showsNew, before: before))
+    }
+
+    private func tell(_ edit: SpokenEdit) {
+        editCount = edit.number
+        showsNew = false
+        if direct { return recorder.edit(edit) }
+        // 按住時一秒十幾次：只差留下的字的，留最後一次就好
+        if let last = edits.last, last.mark.isEmpty, !last.cuts, edit.mark.isEmpty, !edit.cuts { edits.removeLast() }
+        edits.append(edit)
+        SharedStore.edits = edits
+        DarwinNotify.post(Shared.Notify.editDictation)
+    }
+
+    /// 還在刪的時候先不寫新的字，免得剛寫進去就被刪掉。
+    private var isDeleting: Bool { panel.isHoldingDelete || editor.isPeeking || uptime - deletedAt < 0.4 }
+
+    /// 有些單行輸入框不收換行。沒收的話，記錄也要拿掉，不然之後會多刪一個字。
+    private func returnSettled() -> Bool {
+        guard let at = returnedAt else { return true }
+        let text = textDocumentProxy.documentContextBeforeInput ?? ""
+        if insertedPartial.hasSuffix("\n"), seesText, !text.isEmpty, text.last != "\n" {
+            guard uptime - at > 0.6 else { return false }
+            insertedPartial.removeLast()
+            tell(SpokenEdit(number: editCount + 1, kept: insertedPartial, cuts: showsNew))
+        }
+        returnedAt = nil
+        return true
     }
 
     /// 剛寫進輸入框的這一句記成一步，之後可以整句拿掉。
     private func recordSentence() {
         let text = [insertedRefined, insertedTranscript, insertedPartial].first { !$0.isEmpty } ?? ""
-        guard !text.isEmpty else { return }   // 是不是還在原處，等真的要復原時再核對
+        guard !text.isEmpty else { return editor.endSentence() }   // 是不是還在原處，等真的要復原時再核對
         editor.record(base: anchor, replaced: replacedText, inserted: text,
                       raw: insertedRefined.isEmpty ? "" : fullTranscript, session: activeSessionID)
     }
@@ -421,17 +503,27 @@ class KeyboardViewController: UIInputViewController {
         for _ in 0..<count { textDocumentProxy.deleteBackward() }
     }
 
+    /// 新字往後加，修正就刪舊換新。一樣的部分不動。
+    private func rewrite(_ old: String, as new: String) {
+        let common = zip(old, new).prefix { $0 == $1 }.count
+        deleteBackward(count: old.count - common)
+        let rest = String(new.dropFirst(common))
+        if !rest.isEmpty { textDocumentProxy.insertText(rest) }
+    }
+
     /// 游標前是不是還是我們剛插入的那段。使用者可能已經打字、換行或移動游標，
     /// 這時照字數往回刪會刪到別的內容。
     private func cursorFollows(_ text: String) -> Bool {
         guard sameDocument() else { return false }
-        guard let before = textDocumentProxy.documentContextBeforeInput else { return !touchedSinceInsert && !seesText }
+        // 有些 App 只給這一行，句尾是換行的話就什麼都沒有
+        let isNewLine = text.last == "\n" && textDocumentProxy.hasText
+        guard let before = textDocumentProxy.documentContextBeforeInput else { return !touchedSinceInsert && (!seesText || isNewLine) }
         if before.count >= text.count {
             if !text.isEmpty, before.hasSuffix(text) { seesText = true }
             return before.hasSuffix(text)
         }
         // 系統只給游標前的一小段，拿得到的部分吻合就算
-        return !touchedSinceInsert && !before.isEmpty && text.hasSuffix(before)
+        return !touchedSinceInsert && (!before.isEmpty || isNewLine) && text.hasSuffix(before)
     }
 
     /// 官方用來分辨輸入框的編號。宣告是一定有值，但系統內部可能是空的，直接讀會閃退。
@@ -466,13 +558,15 @@ class KeyboardViewController: UIInputViewController {
             return .here
         }
         let now = uptime
-        if insertedPartial.isEmpty, isRecording, Date().timeIntervalSince1970 - startedAt < 0.5 {
+        if insertedPartial.isEmpty, editCount == 0, isRecording, Date().timeIntervalSince1970 - startedAt < 0.5 {
             anchor = text   // 鍵盤剛打開時，系統可能還沒把文字送來
             return .here
         }
         let before = letters(text), expected = letters(anchor + insertedPartial)
         let length = min(before.count, expected.count)
-        let matches = length > 0 ? before.suffix(length) == expected.suffix(length) : before.isEmpty == expected.isEmpty
+        // 有些 App 只給這一行：聆聽中按了換行，游標前就是空的。整個輸入框都空了則是送出了
+        let isNewLine = text.isEmpty && insertedPartial.last == "\n" && textDocumentProxy.hasText
+        let matches = length > 0 ? before.suffix(length) == expected.suffix(length) : before.isEmpty == expected.isEmpty || isNewLine
         if matches {
             if length > 0 { seesText = true }
             mismatchSince = nil
@@ -505,7 +599,7 @@ class KeyboardViewController: UIInputViewController {
         // 鍵盤被系統暫停過：主 App 早就當作離開而停了，回來也不補貼
         if isRecording || isWaiting, uptime - SharedStore.keyboardBeat > RecordingLimit.keyboard { leave() }
         let s = direct ? recorder.state : SharedStore.loadState()
-        applyLateRefined()
+        if !isDeleting { applyLateRefined() }
         guard isRecording || isWaiting else {
             if settleTimer == nil { showIdle() }
             editor.check()
@@ -546,23 +640,29 @@ class KeyboardViewController: UIInputViewController {
             panel.render(.recording(quiet: now - lastHeardAt > 3))
         }
         if s.left, !activeSessionID.isEmpty, s.sessionID == activeSessionID { return leave() }
+        // 手指還在刪，輸入框來不及更新：先不核對位置，也不寫新的字
+        if isDeleting { return mismatchSince = nil }
         switch place() {
         case .left: leave(); return
         case .unsure: return
         case .here: break
         }
-        guard !activeSessionID.isEmpty, s.sessionID == activeSessionID else { return }
+        guard !activeSessionID.isEmpty, s.sessionID == activeSessionID, returnSettled() else { return }
+        // 手動改的還沒傳到，這份文字是改之前的
+        guard s.edits == editCount || s.phase == .error else {
+            // 剛好在自動結束的那一刻改字，錄音那邊已經收尾了：留著畫面上的，不拿舊的蓋掉
+            if [.transcript, .refining, .refined].contains(s.phase) { finishProblem("文字改過了，整理版在 App 的歷史裡") }
+            return
+        }
 
         switch s.phase {
         case .recording, .finalizing:
-            // 即時逐字輸入：新字往後加、修正就刪舊換新
+            // 即時逐字輸入
             if s.partialText != insertedPartial {
-                let common = zip(insertedPartial, s.partialText).prefix(while: { $0 == $1 }).count
-                deleteBackward(count: insertedPartial.count - common)
-                let suffix = String(s.partialText.dropFirst(common))
-                if !suffix.isEmpty { textDocumentProxy.insertText(suffix) }
+                rewrite(insertedPartial, as: s.partialText)
                 insertedPartial = s.partialText
             }
+            showsNew = s.hasNew
             if s.phase == .finalizing, isRecording {
                 isRecording = false
                 isWaiting = true
@@ -585,7 +685,9 @@ class KeyboardViewController: UIInputViewController {
             replaceWithRefined(s.refinedText, retry: true)
         case .error:
             let salvage = !s.refinedText.isEmpty ? s.refinedText : s.transcript
-            if salvage.isEmpty {
+            if salvage.isEmpty, editCount > 0, s.errorMessage == RecordingEngine.silentMessage {
+                finish(.idle(""), hold: 0)   // 講的都自己刪掉了，不是沒聽到
+            } else if salvage.isEmpty {
                 finishProblem(short(s.errorMessage))
             } else {
                 UIPasteboard.general.string = salvage
@@ -621,11 +723,9 @@ class KeyboardViewController: UIInputViewController {
         if !insertedTranscript.isEmpty {
             // 正式結果晚到、比剛才的完整：補上缺的字。對不上就等下次輪詢
             guard cursorFollows(insertedTranscript) else { return }
-            deleteBackward(count: insertedTranscript.count)
         }
-        deleteBackward(count: insertedPartial.count)
+        rewrite(insertedTranscript.isEmpty ? insertedPartial : insertedTranscript, as: text)
         insertedPartial = ""
-        textDocumentProxy.insertText(text)
         insertedTranscript = text
         touchedSinceInsert = false
     }

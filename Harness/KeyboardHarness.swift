@@ -249,9 +249,11 @@ final class HarnessController: UIViewController {
         if CommandLine.arguments.contains("-quick") {
             quickSetup()
             await vocabularyTests()
+            await listeningTests()
             await quickDirectTests()
         } else {
             await engineTests()
+            await listeningTests()
             await leavingTests()
             await directTests()
         }
@@ -344,22 +346,47 @@ final class HarnessController: UIViewController {
         for _ in 0..<7 { tapMic() }   // 連點：開始、結束交錯，最後停在哪都不能亂
         await wait(1)
         let covered = talkKey?.mode != .idle
-        check("亂點之後畫面和狀態一致", key("逗號")?.isHidden == covered && talkKey?.isInkMoving == false)
+        let talking = talkKey?.mode == .recording
+        check("亂點之後畫面和狀態一致", showsKeys == (talking || !covered) && key("逗號")?.isOnInk == talking && talkKey?.isInkMoving == false)
         if talkKey?.mode == .recording { tapMic() }
         send { $0.sessionID = UUID().uuidString; $0.phase = .error; $0.errorMessage = "結束" }
         await wait(1)
-        check("結束後按鍵都回來", talkKey?.mode == .idle && key("逗號")?.isHidden == false)
+        check("結束後按鍵都回來", talkKey?.mode == .idle && showsKeys && key("逗號")?.isOnInk == false)
 
         guard let panel else { return check("鍵盤畫面", false) }
-        let spot = panel.convert(CGPoint(x: 20, y: 20), from: key("刪除"))
-        let normal = panel.hitTest(spot, with: nil)
+        let names = ["復原", "逗號", "句號", "問號", "換行", "刪除"]
+        let places = { names.map { self.key($0).map { panel.convert($0.bounds, from: $0) } ?? .zero } }
+        let idle = places()
         SharedStore.beat()
         tapMic()
-        let covering = panel.hitTest(spot, with: nil)
+        // 黑色還在長的時候就一直點得到，不會消失再出現
+        var steady = true
+        for _ in 0..<20 {
+            steady = steady && showsKeys && places() == idle && panel.hitTest(CGPoint(x: idle[5].midX, y: idle[5].midY), with: nil) === key("刪除")
+            await wait(0.02)
+        }
+        note("聆聽時按鍵和待機同位置、同大小，轉場中一直在", steady && key("刪除")?.isOnInk == true)
+        // 下排整條逐點看：不是按鍵就是空的，沒有一點算講完；上面整塊都是講完
+        let top = idle[0].minY - 8, bottom = panel.bounds.height
+        var wrong = 0, above = 0
+        for x in stride(from: 1.0, to: panel.bounds.width, by: 3) {
+            for y in stride(from: top + 0.5, to: bottom, by: 3) where panel.hitTest(CGPoint(x: x, y: y), with: nil) is TalkView { wrong += 1 }
+        }
+        for x in stride(from: 12.0, to: panel.bounds.width - 12, by: 12) {
+            for y in stride(from: 12.0, to: top - 1, by: 12) where !(panel.hitTest(CGPoint(x: x, y: y), with: nil) is TalkView) { above += 1 }
+        }
+        note("聆聽時按鍵列和縫隙點不到講完，上面的黑色都是講完（\(wrong)、\(above)）", wrong == 0 && above == 0)
+        note("聆聽時復原不能按，換行可以", key("復原")?.isEnabled == false && key("換行")?.isEnabled == true)
+        panel.returnSends = true
+        let blocked = key("換行")?.isEnabled == false
+        panel.returnSends = false
+        note("聆聽時會送出的鍵不能按", blocked)
         tapMic()
+        await wait(0.4)
+        check("整理中按鍵收起來，點哪裡都是說下一句", !showsKeys && panel.hitTest(CGPoint(x: idle[5].midX, y: idle[5].midY), with: nil) is TalkView)
         send { $0.sessionID = UUID().uuidString; $0.phase = .error; $0.errorMessage = "結束" }
         await wait(1)
-        check("說話時點哪裡都是結束，待命時點得到按鍵", normal is KeyButton && covering is TalkView)
+        check("結束後點得到按鍵", panel.hitTest(CGPoint(x: idle[5].midX, y: idle[5].midY), with: nil) is KeyButton && places() == idle)
 
         for width in [320.0, 375, 393] {
             for globe in [false, true] {
@@ -367,7 +394,7 @@ final class HarnessController: UIViewController {
                 sample.showsGlobe = globe
                 sample.frame = CGRect(x: 0, y: 0, width: width, height: KeyboardPanelView.regularHeight)
                 sample.layoutIfNeeded()
-                let all = sample.subviews.compactMap { $0 as? KeyButton }.filter { !$0.isHidden }
+                let all = sample.subviews.flatMap(\.subviews).compactMap { $0 as? KeyButton }.filter { !$0.isHidden }
                 let small = all.filter { key in
                     // 實際點得到的寬高，包含按鍵之間的空隙
                     let y = key.bounds.midY, x = key.bounds.midX
@@ -659,6 +686,7 @@ final class HarnessController: UIViewController {
         press("復原")
         await wait(0.4)
         check("鍵盤直接錄音，復原拿掉整句", field.text == before)
+        await listeningEdits()
     }
 
     /// 按下到真的開始收音要多久；動畫同時在跑。
@@ -792,6 +820,171 @@ final class HarnessController: UIViewController {
         await until { $0.phase == .transcript || $0.phase == .error }
         checkEngine("伺服器一直沒回應：重送一次再換舊模型，共等 \(String(format: "%.0f", -silent.timeIntervalSinceNow)) 秒",
                     engine.state.transcript.hasPrefix("退回streaming"))
+    }
+
+    // MARK: - 聆聽中手動改字、停頓不加句號：真的鍵盤、輸入框和引擎，伺服器照稿講
+
+    /// 稿子的寫法見 mock-server.py 的 script()
+    private func say(_ script: String, llm: String? = nil, after text: String? = nil, until shown: String) async {
+        resetForTalk(asr: "say:\(UUID().uuidString.prefix(8)):" + script, llm: llm)
+        field.text = text ?? before
+        field.becomeFirstResponder()
+        await wait(1.3)
+        tapMic()
+        await see(shown)
+    }
+
+    /// 等輸入框變成這樣，最多 6 秒
+    private func see(_ text: String) async {
+        for _ in 0..<120 where field.text != text { await wait(0.05) }
+    }
+
+    private func stopTalking() async {
+        tapMic()
+        await finished()
+    }
+
+    private func listeningTests() async {
+        engine.setStandby(true)
+        let mic = Task.detached {
+            while !Task.isCancelled {
+                RecordingEngine.shared.ingest(Data(count: 1600), loudness: 0.5)
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        defer { mic.cancel() }
+        await wait(1)
+        await pauseTests()
+        await listeningEdits()
+        engine.setStandby(false)
+        field.text = before
+        await wait(1)
+    }
+
+    private func pauseTests() async {
+        let once = "我在想。@0.5|我在想。$@1|要不要去@3"
+        await say(once, until: before + "我在想")
+        await wait(1)
+        let thinking = field.text
+        await see(before + "我在想，要不要去")
+        let on = field.text
+        await stopTalking()
+        check("停頓一次：想的時候沒有句號，接著講就接下去（\(thinking ?? "")→\(on ?? "")）",
+              thinking == before + "我在想" && on == before + "我在想，要不要去" && field.text == on && SharedStore.loadHistory().first?.transcript == "我在想，要不要去")
+
+        await say("我在想。$@0.5|要不要去日本。$@1|今天很熱。我想吃冰。$@1.5|=然後回家。", until: before + "我在想，要不要去日本，今天很熱。我想吃冰")
+        await stopTalking()
+        check("停頓多次：接縫是逗號、中間的標點不動、最後沒有句號", field.text == before + "我在想，要不要去日本，今天很熱。我想吃冰，然後回家")
+
+        await say("我在想。$@0.5|你要去嗎？$@1", until: before + "我在想，你要去嗎？")
+        await stopTalking()
+        check("停頓後以問句結尾，問號留著", field.text == before + "我在想，你要去嗎？")
+
+        await say("我在想。$@0.5|要不要去。$@1", llm: "echo", until: before + "我在想，要不要去")
+        await stopTalking()
+        check("交給整理的沒有停頓的句號", field.text == before + "整理：我在想，要不要去")
+
+        await say("我在想。$@0.5|要不要去。$@1", llm: "length", until: before + "我在想，要不要去")
+        await stopTalking()
+        check("整理失敗，留下的也沒有停頓的句號", field.text == before + "我在想，要不要去" && engine.state.refinedText.isEmpty)
+
+        await say("我在想。$@0.5|=!/我在想。$@0.5|要不要去。$@1", until: before + "我在想")
+        await stopTalking()
+        check("斷線整段重送，也沒有停頓的句號", field.text == before + "我在想，要不要去")
+    }
+
+    private func listeningEdits() async {
+        let way = direct ? "直接錄音" : "待命"
+        await say("週六十點@0.5|週六十點半去@2.5|週六十點半去接小孩@3/九點@0.5|九點去@1|=九點去接小孩。", until: before + "週六十點")
+        await tapDelete(2)
+        await wait(0.2)
+        let cut = field.text
+        await see(before + "週六九點去")
+        let more = field.text, on = engine.isRecording
+        await wait(1)
+        let still = field.text
+        await stopTalking()
+        check("\(way)：聆聽中刪字，辨識更新和定稿都不會讓它回來（\(cut ?? "")→\(more ?? "")）",
+              cut == before + "週六" && more == before + "週六九點去" && still == more && on
+              && field.text == before + "週六九點去接小孩" && SharedStore.loadHistory().map(\.transcript) == ["週六九點去接小孩"])
+        await wait(1)
+        press("復原")
+        await wait(0.5)
+        check("\(way)：講完按一次復原，回到講話前", field.text == before)
+
+        await say("嗯週六十點@0.5/九點@0.5|=九點碰面", llm: "echo", until: before + "嗯週六十點")
+        await tapDelete(2)
+        await see(before + "嗯週六九點")
+        await stopTalking()
+        check("\(way)：AI 整理拿到的是改過的字", field.text == before + "整理：嗯週六九點碰面")
+
+        await say("今天天氣@0.5|=今天天氣很好。/我們@0.7|=我們出去", llm: "strip", until: before + "今天天氣")
+        press("，")
+        await wait(0.1)
+        let marked = field.text
+        await see(before + "今天天氣很好，我們")
+        let late = field.text
+        await stopTalking()
+        check("\(way)：聆聽中加標點，晚到的字補在前面，整理也洗不掉（\(marked ?? "")→\(late ?? "")）",
+              marked == before + "今天天氣，" && late == before + "今天天氣很好，我們" && field.text == before + "今天天氣很好，我們出去")
+
+        await say("第一行@0.5|=第一行。/第二@0.5|=第二行", llm: "strip", until: before + "第一行")
+        press("換行")
+        await see(before + "第一行\n第二")
+        let line = field.text, typing = engine.isRecording
+        await stopTalking()
+        check("\(way)：聆聽中換行，繼續聽", line == before + "第一行\n第二" && typing && field.text == before + "第一行\n第二行")
+
+        await say("一二三四五@0.5|一二三四五六七八九十@1|一二三四五六七八九十甲乙@1.5|一二三四五六七八九十甲乙丙丁@2/新@0.5|新的話@1", until: before + "一二三四五")
+        await holdDelete(atMost: 5) { self.field.text == self.before }
+        let empty = field.text
+        await see(before + "新的話")
+        let fresh = field.text, recording = engine.isRecording
+        await stopTalking()
+        check("\(way)：按住刪除時文字還在進來，放開後只接新講的（\(empty ?? "")→\(fresh ?? "")）",
+              empty == before && fresh == before + "新的話" && recording && field.text == before + "新的話")
+
+        await say("欸欸@0.5/晚安@1.5", after: "早安今天好", until: "早安今天好欸欸")
+        await tapDelete(4)
+        await wait(0.3)
+        let less = field.text
+        await see("早安今晚安")
+        await stopTalking()
+        let joined = field.text
+        await wait(1)
+        press("復原")
+        await wait(0.5)
+        check("\(way)：刪到講話前就有的字，接在游標後面；復原一次全部回來（\(less ?? "")→\(joined ?? "")）",
+              less == "早安今" && joined == "早安今晚安" && field.text == "早安今天好")
+
+        await say("週六十點@0.5/九點@0.5|!@1/九點整@0.5|=九點整見", until: before + "週六十點")
+        await tapDelete(2)
+        await see(before + "週六九點整")
+        await stopTalking()
+        check("\(way)：刪字後斷線，重連補送只有新講的", field.text == before + "週六九點整見")
+
+        await say("週六十點@0.5/九點@0.5|=!/=九點見", until: before + "週六十點")
+        await tapDelete(2)
+        await see(before + "週六九點")
+        await stopTalking()
+        check("\(way)：刪字後整段重新辨識，刪掉的也不會回來", field.text == before + "週六九點見")
+
+        await say("週六十點@0.5/九點@0.5", llm: "length", until: before + "週六十點")
+        await tapDelete(2)
+        await see(before + "週六九點")
+        await stopTalking()
+        check("\(way)：刪字後整理失敗，留下改過的字", field.text == before + "週六九點" && engine.state.refinedText.isEmpty)
+
+        await say("一句話@0.5", until: before + "一句話")
+        await holdDelete(atMost: 5) { self.field.text == self.before }
+        other.becomeFirstResponder()
+        for _ in 0..<50 where engine.isRecording { await wait(0.02) }
+        let stopped = !engine.isRecording
+        await wait(2)
+        check("\(way)：改過字之後換輸入框照樣停，不寫到別的地方", stopped && field.text == before && other.text == "別的對話")
+        field.becomeFirstResponder()
+        _ = SharedStore.takeNotice()
+        await wait(1)
     }
 
     // MARK: - 離開就停：真的鍵盤＋真的引擎，麥克風一直有聲音進來
@@ -1058,6 +1251,8 @@ final class HarnessController: UIViewController {
         note("斷線看得出是連線問題", RecordingLog.all.first?.kind == .connection)
         let cut = usage.report(nil)
         checkUsage("斷線補送照實算兩次、句子一句", lines(.asr, in: cut).first?.calls == 2 && cut.sentences == 1, cut)
+
+        await listeningEdits()
 
         await talk()
         tapMic()
@@ -1768,6 +1963,8 @@ final class HarnessController: UIViewController {
         return nil
     }
 
+    /// 下排按鍵看得到
+    private var showsKeys: Bool { key("逗號")?.superview.map { !$0.isHidden && $0.alpha == 1 } ?? false }
     private var talkKey: TalkView? { find(TalkView.self) }
     private func tapMic() { talkKey?.onTap?() }
     private func key(_ label: String) -> KeyButton? {

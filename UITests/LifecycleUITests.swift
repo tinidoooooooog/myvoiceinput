@@ -353,6 +353,26 @@ final class RealKeyboardUITests: XCTestCase {
         pause(3)
         checkStopped("直接錄音-按結束", field: text + "去接小孩再買牛奶")
 
+        // 聆聽中改字：假伺服器每條連線都從頭講同一句
+        startOver()
+        text = talk()
+        key("刪除").tap()
+        pause(3)
+        let cut = value(fieldA), rest = "去接小孩再買牛奶"
+        check("聆聽中刪一個字，之後講的接上（\(cut)）", cut == String(text.dropLast()) + head)
+        key("逗號").tap()
+        pause(4)
+        let marked = value(fieldA)
+        check("聆聽中加逗號，晚到的字在前面（\(marked)）", marked == cut + rest + "，" + head)
+        XCTAssertTrue(isSending(), "聆聽中改字：錄音斷了")
+        picture("直接錄音-聆聽中改字")
+        host.buttons["結束說話"].tap()
+        pause(4)
+        check("改過字的定稿（\(value(fieldA))）", value(fieldA) == marked + rest)
+        key("復原").tap()
+        pause(1)
+        check("改過字的，一次復原（\(value(fieldA))）", value(fieldA) == "別的對話")
+
         startOver()
         text = talk()
         openControlCenter()

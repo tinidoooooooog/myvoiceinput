@@ -30,6 +30,8 @@ final class KeyboardPanelView: UIView {
     let globeKey = KeyButton(.icon(.globe), label: "下一個鍵盤")
     private(set) var screen: Screen?
 
+    /// 下排按鍵。自成一條，按鍵之間的縫才不會點到別的東西
+    private let row = UIView()
     private let undoKey = KeyButton(.icon(.undo), label: "復原")
     private let commaKey = KeyButton(.mark("，"), label: "逗號")
     private let stopKey = KeyButton(.mark("。"), label: "句號")
@@ -79,11 +81,6 @@ final class KeyboardPanelView: UIView {
         talk.onTap = { [weak self] in
             self?.press { if case .needsStandby = $0.screen { $0.onOpenApp?() } else { $0.onMic?() } }
         }
-        talk.onCovered = { [weak self] covered in
-            // 蓋滿之後才收，圓角邊緣才不會露出下面的白色
-            guard let self else { return }
-            for key in self.keys where key !== self.globeKey || self.showsGlobe { key.isHidden = covered }
-        }
         undoKey.onPress = { [weak self] in self?.press { $0.onUndo?() } }
         commaKey.onPress = { [weak self] in self?.press { $0.onType?("，") } }
         stopKey.onPress = { [weak self] in self?.press { $0.onType?("。") } }
@@ -95,8 +92,8 @@ final class KeyboardPanelView: UIView {
         undoKey.isEnabled = false
         globeKey.isHidden = true
 
-        keys.forEach(addSubview)
-        for view in [talk, title, note, putBackButton] { addSubview(view) }
+        keys.forEach(row.addSubview)
+        for view in [row, talk, title, note, putBackButton] { addSubview(view) }
     }
 
     var showsGlobe = false {
@@ -113,6 +110,8 @@ final class KeyboardPanelView: UIView {
         lastDelete = now
         onDelete?(continuing)
     }
+
+    var isHoldingDelete: Bool { deleteKey.isHeld }
 
     private func deleteHeld() { onHoldDelete?(now - lastDelete >= 1) }
 
@@ -132,17 +131,19 @@ final class KeyboardPanelView: UIView {
         guard area.width > 0, area.height > keyHeight else { return }
 
         talk.frame = CGRect(x: area.minX, y: area.minY, width: area.width, height: area.height - keyHeight - 8)
-        talk.inkRect = CGRect(origin: .zero, size: area.size)
+        // 黑色比按鍵多出一圈，聆聽時四個角的按鍵才不會凸出去
+        talk.inkRect = CGRect(origin: .zero, size: area.size).insetBy(dx: -6, dy: -6)
 
         // 有地球鍵時一排七顆，寬度平均一點，小螢幕上每顆仍有 44 點
-        let row: [(KeyButton, CGFloat)] = showsGlobe
+        row.frame = CGRect(x: 0, y: area.maxY - keyHeight - 8, width: bounds.width, height: keyHeight + 16)
+        let sizes: [(KeyButton, CGFloat)] = showsGlobe
             ? [(globeKey, 1), (undoKey, 1), (commaKey, 1), (stopKey, 1), (questionKey, 1), (returnKey, area.width < 330 ? 1 : 1.25), (deleteKey, 1)]
             : [(undoKey, 1.12), (commaKey, 1), (stopKey, 1), (questionKey, 1), (returnKey, 1.25), (deleteKey, 1.12)]
         let gap: CGFloat = 6
-        let unit = (area.width - gap * CGFloat(row.count - 1)) / row.reduce(0) { $0 + $1.1 }
+        let unit = (area.width - gap * CGFloat(sizes.count - 1)) / sizes.reduce(0) { $0 + $1.1 }
         var x = area.minX
-        for (key, weight) in row {
-            key.frame = CGRect(x: x, y: area.maxY - keyHeight, width: unit * weight, height: keyHeight)
+        for (key, weight) in sizes {
+            key.frame = CGRect(x: x, y: 8, width: unit * weight, height: keyHeight)
             x += unit * weight + gap
         }
 
@@ -179,6 +180,38 @@ final class KeyboardPanelView: UIView {
         switch screen {
         case .opening, .recording, .processing: return true
         default: return false
+        }
+    }
+
+    private var isListening: Bool {
+        switch screen {
+        case .opening, .recording: return true
+        default: return false
+        }
+    }
+
+    /// 聆聽中按鍵留在原位、換成黑底的顏色；整理中淡出；其他時候墊在黑色下面，黑色縮回去就露出來。
+    private func updateRow(animated: Bool) {
+        let isListening = isListening, wasHidden = row.isHidden || row.alpha == 0
+        undoKey.isEnabled = canUndo && !isListening
+        undoKey.isHot = undoKey.isEnabled
+        returnKey.isEnabled = !(isListening && returnSends)   // 還沒定稿，不能送出去
+        if screen == .processing {
+            guard !wasHidden else { return }
+            deleteKey.cancelTracking(with: nil)
+            UIView.animate(withDuration: animated ? 0.16 : 0, delay: 0, options: [.beginFromCurrentState]) { self.row.alpha = 0 }
+            return
+        }
+        if isListening { bringSubviewToFront(row) } else if wasHidden { sendSubviewToBack(row) }
+        let paint = { self.keys.forEach { $0.isOnInk = isListening } }
+        if wasHidden {
+            paint()
+            row.layer.removeAllAnimations()
+            UIView.animate(withDuration: animated && isListening ? 0.16 : 0) { self.row.alpha = 1 }
+        } else if animated, keys[0].isOnInk != isListening {
+            UIView.transition(with: row, duration: 0.22, options: [.transitionCrossDissolve, .allowUserInteraction], animations: paint)
+        } else {
+            paint()
         }
     }
 
@@ -224,7 +257,8 @@ final class KeyboardPanelView: UIView {
         note.textAlignment = covers ? .left : .center
         layoutTexts()
         talk.setMode(mode, animated: animated)
-        for key in keys { key.accessibilityElementsHidden = covers }
+        row.accessibilityElementsHidden = new == .processing
+        updateRow(animated: animated)
         talk.describe()
         switch mode {
         case .blocked:
@@ -265,7 +299,7 @@ final class KeyboardPanelView: UIView {
     }
 
     var canUndo = false {
-        didSet { if canUndo != oldValue { undoKey.isEnabled = canUndo; undoKey.isHot = canUndo } }
+        didSet { if canUndo != oldValue { updateRow(animated: false) } }
     }
 
     /// 剛拿掉整句時，右上角可以放回逐字稿。
@@ -274,6 +308,11 @@ final class KeyboardPanelView: UIView {
             guard canPutBack != oldValue else { return }
             putBackButton.isHidden = !canPutBack
         }
+    }
+
+    /// 這個輸入框的換行鍵是送出、搜尋這類動作
+    var returnSends = false {
+        didSet { if returnSends != oldValue { updateRow(animated: false) } }
     }
 
     /// 空字串是一般換行，用圖示；送出、搜尋這些動作用文字。
@@ -297,6 +336,8 @@ final class KeyButton: UIControl {
     private let picture = UIImageView()
     private let text = UILabel()
     private var holdTimer: Timer?
+    /// 手指還按著會連發的鍵
+    var isHeld: Bool { holdTimer != nil }
 
     init(_ face: Face, label: String) {
         super.init(frame: .zero)
@@ -350,12 +391,14 @@ final class KeyButton: UIControl {
 
     /// 復原能用的時候是黃色
     var isHot = false { didSet { paint() } }
+    /// 在黑底上
+    var isOnInk = false { didSet { paint() } }
     override var isEnabled: Bool { didSet { paint() } }
     override var isHighlighted: Bool { didSet { paint() } }
 
     private func paint() {
-        backgroundColor = isHot ? Palette.yellow : Palette.key
-        let color = isHot ? Palette.ink : Palette.text
+        backgroundColor = isHot ? Palette.yellow : isOnInk ? Palette.inkKey : Palette.key
+        let color = isHot ? Palette.ink : isOnInk ? Palette.inkText : Palette.text
         picture.tintColor = color
         text.textColor = color
         alpha = !isEnabled ? 0.32 : isHighlighted ? 0.55 : 1

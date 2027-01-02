@@ -72,7 +72,7 @@ grep -q "RESULT PASS" captures/keyboard-results.txt || RESULT=1
 [ $LIFECYCLE = 0 ] || RESULT=1
 [ "$SCOPE" = quick ] || [ $RESULT = 0 ] || exit 1
 
-KEYBOARD_SCREENS="kb-idle kb-recording kb-quiet kb-opening kb-processing kb-blocked kb-access kb-problem kb-notice kb-done kb-putback kb-send kb-globe"
+KEYBOARD_SCREENS="kb-idle kb-recording kb-listen-send kb-listen-globe kb-compact-recording kb-quiet kb-opening kb-processing kb-blocked kb-access kb-problem kb-notice kb-done kb-putback kb-send kb-globe"
 open_screen app-first 8   # 第一次啟動較慢，先暖機
 for style in light dark; do
   xcrun simctl ui "$UDID" appearance $style
@@ -113,7 +113,10 @@ if [ -n "$UDID" ]; then
   open_screen app-first 8
   for style in light dark; do
     xcrun simctl ui "$UDID" appearance $style
-    for name in kb-idle kb-recording kb-quiet kb-blocked kb-access kb-notice kb-putback kb-globe app-first app-result app-recording; do shot "$name" "small-$style-$name"; done
+    for name in kb-idle kb-recording kb-listen-send kb-listen-globe kb-quiet kb-blocked kb-access kb-notice kb-putback kb-globe app-first app-result app-recording; do shot "$name" "small-$style-$name"; done
+    xcrun simctl ui "$UDID" content_size accessibility-extra-large
+    for name in kb-recording kb-quiet kb-listen-send; do shot "$name" "small-$style-large-$name"; done
+    xcrun simctl ui "$UDID" content_size large
   done
 fi
 exit $RESULT

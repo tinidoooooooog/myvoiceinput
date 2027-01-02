@@ -13,8 +13,6 @@ final class TalkView: UIControl {
     var levelProvider: (() -> CGFloat)?
     /// 手指一碰到就觸發，不等放開。`blocked` 會離開目前的 App，所以等放開才算。
     var onTap: (() -> Void)?
-    /// 黑色完全蓋滿，或開始縮回去。底下的東西蓋滿後可以先收起來。
-    var onCovered: ((Bool) -> Void)?
     /// 黑色長滿後的範圍；鍵盤會連下排按鍵一起蓋住。
     var inkRect: CGRect? { didSet { if inkRect != oldValue { setNeedsLayout() } } }
     /// 麥克風下面留給文字的高度，0 是麥克風置中。
@@ -139,7 +137,8 @@ final class TalkView: UIControl {
     // MARK: - 觸控
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        (covers ? cover : bounds).contains(point)
+        // 聆聽中下排是按鍵，不算說話鍵
+        (mode == .processing ? cover : bounds).contains(point)
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
@@ -213,7 +212,6 @@ final class TalkView: UIControl {
         ink.isHidden = false
         ink.opacity = 1
         wave.opacity = covering ? 1 : 0
-        if !covering { onCovered?(false) }
 
         guard animated else { return inkArrived(token) }
         isInkMoving = true
@@ -256,7 +254,6 @@ final class TalkView: UIControl {
         isInkMoving = false
         place(covers ? cover : capsule, radius: covers ? Self.cornerRadius : 21 * micScale)
         ink.isHidden = !covers
-        if covers { onCovered?(true) }
     }
 
     // MARK: - 聲波
@@ -286,20 +283,30 @@ final class TalkView: UIControl {
     private var ripple: CGFloat = 0            // 整理中那個小鼓起的大小
     private var modeStart: CFTimeInterval = 0
     private var reachFrom = WaveSize.startWidth / 2        // 聲波半寬的動畫
+    private var middleFrom: CGFloat = 0, middleShown: CGFloat = 0   // 聲波中線高度的動畫，和寬度一起變
     private var reachStart: CFTimeInterval = 0
     private var reachTime = TalkView.waveTime
 
     private var link: CADisplayLink?
     private var lastTick: CFTimeInterval = 0
 
-    private func reach(at now: CFTimeInterval) -> CGFloat {
+    private func eased(at now: CFTimeInterval) -> CGFloat {
         let t = reachTime > 0 ? min(max((now - reachStart) / reachTime, 0), 1) : 1
-        let target = (mode == .processing ? WaveSize.busyWidth : WaveSize.width) / 2
-        return reachFrom + (target - reachFrom) * CGFloat(1 - pow(1 - t, 3))
+        return CGFloat(1 - pow(1 - t, 3))
     }
+
+    private func reach(at now: CFTimeInterval) -> CGFloat {
+        let target = (mode == .processing ? WaveSize.busyWidth : WaveSize.width) / 2
+        return reachFrom + (target - reachFrom) * eased(at: now)
+    }
+
+    /// 聆聽中在按鍵上方的空間置中，整理中在整塊黑色置中。
+    private var middle: CGFloat { mode == .processing ? cover.height / 2 : bounds.midY - cover.minY }
+    private func middle(at now: CFTimeInterval) -> CGFloat { middleFrom + (middle - middleFrom) * eased(at: now) }
 
     private func waveChanged(fresh: Bool, animated: Bool) {
         let now = CACurrentMediaTime()
+        middleFrom = fresh ? middle : middleShown
         // 從畫面上目前的寬度接著變
         reachFrom = fresh ? WaveSize.startWidth / 2 : wave.path.map { $0.boundingBoxOfPath.width / 2 } ?? WaveSize.startWidth / 2
         reachStart = now + (fresh ? 0.09 : 0)
@@ -398,7 +405,8 @@ final class TalkView: UIControl {
             bumps.append(Bump(center: 0.5 + 0.36 * CGFloat(sin(t / 0.24)), spread: WaveSize.rippleSpread,
                               up: WaveSize.ripple * ripple, down: WaveSize.ripple * ripple))
         }
-        wave.path = Self.wavePath(center: CGPoint(x: size.width / 2, y: size.height / 2), reach: reach(at: now), bumps: bumps)
+        middleShown = middle(at: now)
+        wave.path = Self.wavePath(center: CGPoint(x: size.width / 2, y: middleShown), reach: reach(at: now), bumps: bumps)
     }
 
     /// 和圖示同一種畫法：幾個鼓起的波峰連成一整塊，兩端收尖。

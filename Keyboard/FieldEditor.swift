@@ -15,6 +15,17 @@ final class FieldEditor {
         var session = ""
         var seen: String?          // 有些 App 只給這一行的文字：改完後實際讀到的樣子
         var expected: String { base + inserted }
+
+        /// 接著做的那一步併進來，變成一次退回。
+        func merged(_ next: Step) -> Step {
+            var all = self
+            let own = min(inserted.count, next.removed.count)   // 先刪到的是自己加的字，再來才是前面的
+            all.inserted = inserted.dropLast(own) + next.inserted
+            all.removed = next.removed.dropLast(own) + removed
+            if own == inserted.count { all.base = next.base }
+            all.seen = nil
+            return all
+        }
     }
     private struct Offer { let base: String, after: String, raw: String }
 
@@ -29,7 +40,9 @@ final class FieldEditor {
     private var holding = false            // 這一輪已經開始連刪
     private var guesses = false            // 系統用手上的字推測刪完的樣子，刪光後要動游標才會給前面的字
     private var gone: [Character] = []     // 剛刪掉、App 可能還沒處理完的字，照原本的順序
-    private var found: String?             // 往前看到的字，給下一次刪除當前文
+    private var found: String?             // 往前看到的字，或正在講的這句，給下一次改動當前文
+    private var start: Int?                // 正在講的這一句從第幾步開始
+    private var blind = false              // 正在講，而且這個 App 不給文字：只動自己寫進去的字，也不移動游標
 
     var canUndo: Bool { !steps.isEmpty }
     var canPutBack: Bool { offer != nil }
@@ -52,7 +65,6 @@ final class FieldEditor {
     private var round = 0                  // 換輸入框就加一，還在往前看的會停下來
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    private static let marks: Set<Character> = ["，", "。", "？"]
     private static let limit = 30
 
     init(field: @escaping () -> UITextDocumentProxy, documentID: @escaping () -> UUID?) {
@@ -105,10 +117,11 @@ final class FieldEditor {
 
     func type(_ key: String) {
         if isPeeking { return whenFree { [weak self] in self?.type(key) } }
+        let known = found
         begin()
-        let old = before()
+        let old = known ?? before()
         var step = Step(base: old, inserted: key, removed: field().selectedText ?? "", after: ahead)
-        if step.removed.isEmpty, let new = key.first, Self.marks.contains(new), let last = old.last, Self.marks.contains(last) {
+        if step.removed.isEmpty, let new = key.first, SpokenText.marks.contains(new), let last = old.last, SpokenText.marks.contains(last) {
             guard last != new else { return }
             field().deleteBackward()
             step.base.removeLast()
@@ -120,7 +133,7 @@ final class FieldEditor {
 
     /// continuing：和上一下是同一輪（連點或按住），復原時一次退回。
     func delete(continuing: Bool) {
-        if isPeeking || dried && behind.isEmpty {
+        if isPeeking || dried && behind.isEmpty && !blind {
             queue.append { [weak self] in self?.delete(continuing: continuing) }
             if !isPeeking { Task { await peek() } }
             isPeeking = true
@@ -145,6 +158,7 @@ final class FieldEditor {
                     // 上一下真的刪了讀不到的字，不知道是什麼：之前的都不能復原
                     begin()
                     steps = []
+                    if start != nil { start = 0 }
                     joins = false
                     step = Step(base: got, after: ahead)
                 } else {
@@ -184,6 +198,7 @@ final class FieldEditor {
             if pastEdge, !behind.isEmpty { delete(continuing: false) }
             return
         }
+        if blind { top = true }
         guard !(top && step.base.isEmpty) else { return }
         step.seen = nil
         if !holding { step.base = clean(step.base) }
@@ -196,7 +211,7 @@ final class FieldEditor {
         guard Self.sameTail(got, step.base) else { return }
 
         let old = step.base
-        let count = min(fast ? Self.piece(old) : 1, old.count - (top ? 0 : sign(old)))
+        let count = min(fast && !blind ? Self.piece(old) : 1, old.count - (top ? 0 : sign(old)))
         if count > 0 {
             let shown = behind
             for _ in 0..<count { field().deleteBackward() }
@@ -284,6 +299,7 @@ final class FieldEditor {
         queue = []
         waiting.forEach { $0() }
         found = nil
+        onChange()
     }
 
     private struct Look: Equatable { var before: String, after: String }
@@ -413,8 +429,55 @@ final class FieldEditor {
         queue.append(action)
     }
 
+    // MARK: - 正在講的這一句
+
+    /// 從這裡開始講話。聆聽中改過的每一步最後會併成一步，講完按一次復原就回到開始講話前。
+    func beginSentence() {
+        start = steps.count
+        blind = false
+    }
+
+    /// 聆聽中要改字之前：這一句目前在輸入框裡的樣子。
+    func continueSentence(base: String, inserted: String, replaced: String, blind: Bool) {
+        guard let start else { return }
+        begin()
+        steps.removeLast(steps.count - start)
+        let step = Step(base: base, inserted: inserted, removed: replaced, after: ahead)
+        steps.append(step)
+        dried = false
+        self.blind = blind
+        edited(to: step.expected, from: [])
+        found = step.expected
+    }
+
+    /// 這一句到目前為止：base 是講話前就有而且還在的字，removed 是講話前就有、被刪掉或換掉的字。
+    var sentence: Step? {
+        guard let start, steps.count > start else { return nil }
+        return steps[(start + 1)...].reduce(steps[start]) { $0.merged($1) }
+    }
+    /// 剛才這一步加的標點或換行，nil 是刪除
+    var typed: String? {
+        guard let start, steps.count > start + 1, !deleting else { return nil }
+        return steps.last?.inserted
+    }
+    var isDeleting: Bool { deleting }
+
+    func endSentence() {
+        if let all = sentence, let start {
+            steps.removeLast(steps.count - start)
+            if !(all.inserted + all.removed).isEmpty { steps.append(all) }
+        }
+        start = nil
+        blind = false
+        deleting = false
+        found = nil
+    }
+
     /// 講進去的一句。
     func record(base: String, replaced: String, inserted: String, raw: String, session: String) {
+        if let start { steps.removeLast(steps.count - start) }
+        start = nil
+        blind = false
         begin()
         push(Step(base: base, inserted: inserted, removed: replaced, after: ahead, raw: raw == inserted ? "" : raw, session: session),
              from: [base + raw])
@@ -424,6 +487,10 @@ final class FieldEditor {
     func refined(session: String, text: String) {
         // 晚到的整理版已經換進輸入框，記錄也要跟著換
         guard !session.isEmpty, let index = steps.firstIndex(where: { $0.session == session }) else { return }
+        if let start, let all = sentence {
+            steps.replaceSubrange(start..., with: [all])
+            deleting = false
+        }
         steps[index].raw = steps[index].inserted
         steps[index].inserted = text
         steps[index].seen = nil
@@ -451,7 +518,10 @@ final class FieldEditor {
 
     private func push(_ step: Step, from old: [String]) {
         steps.append(step)
-        if steps.count > Self.limit { steps.removeFirst() }
+        if steps.count > Self.limit {
+            steps.removeFirst()
+            start = start.map { max(0, $0 - 1) }
+        }
         edited(to: step.expected, from: old)
         onChange()
     }
@@ -466,6 +536,8 @@ final class FieldEditor {
         gone = []
         found = nil
         steps = []
+        start = nil
+        blind = false
         offer = nil
         waitingUndos = 0
         deleting = false

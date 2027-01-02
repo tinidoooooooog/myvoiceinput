@@ -10,6 +10,8 @@ enum Shared {
     enum Notify {
         static let startDictation = "com.chechangche.voiceinput.start"
         static let stopDictation  = "com.chechangche.voiceinput.stop"
+        /// 聆聽中在鍵盤上改了字，內容在 SharedStore.edits
+        static let editDictation  = "com.chechangche.voiceinput.edit"
         /// 鍵盤已經離開那個輸入框：收鍵盤、換輸入法、換 App 或換到別的輸入框
         static let leaveDictation = "com.chechangche.voiceinput.leave"
         static let stateChanged   = "com.chechangche.voiceinput.state"
@@ -21,6 +23,7 @@ enum Shared {
         static let vocabulary    = "vocabulary"           // [String]
         static let historyJSON   = "history"
         static let inputContext  = "inputContext"         // InputContext，取用一次就刪
+        static let edits         = "spokenEdits"          // [SpokenEdit]，這一句聆聽中改過的地方
         static let keyboardBeat  = "keyboardBeat"         // 錄音中鍵盤的報到，開機後秒數
         static let notice        = "notice"               // 下次看到鍵盤或 App 要說的一句話，看過就刪
         static let drafts        = "keyboardDrafts"       // [Draft]，鍵盤直接錄音還沒存好的句子
@@ -49,6 +52,10 @@ struct DictationState: Codable {
     var phase: Phase = .idle
     var sessionID: String = ""
     var partialText: String = ""
+    /// partialText 裡有上次手動改過之後新講的字
+    var hasNew: Bool = false
+    /// 已經照著做的手動修改，到第幾次
+    var edits: Int = 0
     var transcript: String = ""
     var refinedText: String = ""
     var errorMessage: String = ""
@@ -147,6 +154,15 @@ enum SharedStore {
     /// 舊版把前文一直留著，升級後清掉。
     static func removeOldContext() {
         for key in ["contextBefore", "contextAfter", "hostAppID"] { Shared.defaults.removeObject(forKey: key) }
+    }
+
+    // MARK: 聆聽中的手動修改（只有鍵盤寫、只有主 App 讀，靠編號分辨做過的）
+    static var edits: [SpokenEdit] {
+        get { Shared.defaults.data(forKey: Shared.Key.edits).flatMap { try? JSONDecoder().decode([SpokenEdit].self, from: $0) } ?? [] }
+        set {
+            if newValue.isEmpty { Shared.defaults.removeObject(forKey: Shared.Key.edits) }
+            else { Shared.defaults.set(try? JSONEncoder().encode(newValue), forKey: Shared.Key.edits) }
+        }
     }
 
     // MARK: 遲到的整理版（下一句已經開始錄，上一句才整理好）

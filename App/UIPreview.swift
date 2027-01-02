@@ -194,7 +194,7 @@ private struct KeyboardStage: View {
                 .overlay(RoundedRectangle(cornerRadius: 21).stroke(Color(uiColor: .separator)))
                 .padding(12)
             PanelHost(name: name, screen: screen, canUndo: undo, canPutBack: putBack)
-                .frame(height: KeyboardPanelView.regularHeight)
+                .frame(height: name.hasPrefix("kb-compact") ? KeyboardPanelView.compactHeight : KeyboardPanelView.regularHeight)
                 .padding(.bottom, 58)
                 // 模擬系統鍵盤底色，實機由系統提供
                 .background(Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
@@ -212,7 +212,7 @@ private struct KeyboardStage: View {
         case "kb-notice": screen = .idle("已自動結束，內容在歷史紀錄")
         case "kb-problem": screen = .problem("沒聽到內容，再說一次")
         case "kb-opening": screen = .opening
-        case "kb-recording": screen = .recording(quiet: false)
+        case "kb-recording", "kb-listen-send", "kb-listen-globe", "kb-compact-recording": screen = .recording(quiet: false)
         case "kb-quiet": screen = .recording(quiet: true)
         case "kb-processing": screen = .processing
         case "kb-done":
@@ -255,8 +255,9 @@ private struct PanelHost: UIViewRepresentable {
         let view = KeyboardPanelView()
         let start = Date()
         view.talk.levelProvider = { UIPreview.speech(at: Date().timeIntervalSince(start)) }
-        if name == "kb-send" { view.returnTitle = "傳送" }
+        if name == "kb-send" || name == "kb-listen-send" { view.returnTitle = "傳送"; view.returnSends = true }
         if name == "kb-globe" { view.showsGlobe = true; view.returnTitle = "下一個" }
+        if name == "kb-listen-globe" { view.showsGlobe = true }
         view.render(screen, animated: false)
         return view
     }

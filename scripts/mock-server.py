@@ -12,6 +12,17 @@ hangs = 0
 cuts = set()
 total = 0  # 全部連線收到的聲音位元組，用來確認停止後真的沒有再送
 nofinals = 0
+said = {}  # 照稿講的模型各連了幾次
+
+
+def script(model):
+    """「say:編號:第一條連線/第二條連線」。每條是「字@收到幾秒聲音時送出|…|=結束時的正式結果」，
+    字後面的 $ 是這句講完（停頓），! 是斷線。回傳這條連線的（即時文字, 正式結果）。"""
+    said[model] = said.get(model, -1) + 1
+    lines = model.split(":", 2)[2].split("/")
+    items = lines[said[model]].split("|") if said[model] < len(lines) else []
+    steps = [(float(at), text) for text, _, at in (i.rpartition("@") for i in items if not i.startswith("="))]
+    return steps, next((i[1:] for i in items if i.startswith("=")), None)
 
 
 async def asr(request):
@@ -19,6 +30,7 @@ async def asr(request):
     ws = web.WebSocketResponse()
     await ws.prepare(request)
     model, started, received, live, summary = "", False, 0, False, ""
+    steps, final, now = [], None, ""
 
     async def event(name, output=None, usage=None, **header):
         payload = {"output": output or {}} | ({"usage": usage} if usage else {})
@@ -32,6 +44,17 @@ async def asr(request):
             if not started:
                 await event("task-failed", error_message="audio before task-started")
                 break
+            if model.startswith("say:"):
+                received += len(msg.data)
+                total += len(msg.data)
+                while steps and received >= steps[0][0] * 32000:
+                    now = steps.pop(0)[1]
+                    if now == "!":
+                        await ws.close()
+                        break
+                    await text(now.rstrip("$"), end=now.endswith("$"))
+                    now = "" if now.endswith("$") else now
+                continue
             if model == "pause" and received == 0:
                 await text("第一句，", end=True)
             elif received == 0 and live and model not in ("count", "praise", "praise-slow", "praise-drop", "words", "late", "hang", "params", "quiet", "mute"):
@@ -58,6 +81,8 @@ async def asr(request):
             context = "".join(c["text"] for m in payload["input"].get("context", []) for c in m["content"])
             words = payload["parameters"].get("vocabulary", {})
             summary = f'{payload["parameters"].get("vad_model")}|{live}|{context}'
+            if model.startswith("say:"):
+                steps, final = script(model)
             if model == "reject":
                 await event("task-failed", error_message="Model not exist.")
                 break
@@ -70,6 +95,14 @@ async def asr(request):
             await asyncio.sleep(6 if model == "late" else 0.2)  # 逼客戶端先緩衝
             started = True
             await event("task-started")
+        elif action == "finish-task" and model.startswith("say:"):
+            await asyncio.sleep(0.3)
+            if final == "!":
+                await ws.close()
+                break
+            if final or now:
+                await text(final or now, end=True)
+            await event("task-finished")
         elif action == "finish-task":
             if model == "praise-slow":
                 await asyncio.sleep(2)  # 逼客戶端先拿即時文字去整理
@@ -125,6 +158,8 @@ async def chat(request):
         answer = "我沒辦法查詢即時資料，建議你打開地圖看看路況再出發。"
     if model == "rules":
         answer = body["messages"][0]["content"]
+    if model == "strip":  # 標點和換行都拿掉，看手動加的有沒有留住
+        answer = "".join(c for c in transcript if c not in "，。？\n")
     if model == "length":
         answer, reason = answer[:6], "length"
     print("chat", model, transcript, reason, flush=True)

@@ -9,6 +9,9 @@ enum Palette {
     /// 一般底色上的字和圖示。黃色在白底上看不清楚，不拿來寫字
     static let text = dynamic(0x1C1A17, dark: 0xF4F4F2)
     static let key = dynamic(0xFFFFFF, dark: 0x43454A)
+    /// 聆聽中黑底上的按鍵，深淺色都一樣
+    static let inkKey = color(0x3A3733)
+    static let inkText = color(0xF4F4F2)
 
     private static func color(_ hex: Int) -> UIColor {
         UIColor(red: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
